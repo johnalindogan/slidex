@@ -954,7 +954,7 @@ body.ssp-playlist-window #dock-toggle-btn {
 #bmusic span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
 #bmusic.music-live{border-color:rgba(159,208,255,.6);color:#cfe7ff;}
 body.ssp-playlist-window #bmusic,body.ssp-playlist-window #musicTab{display:none;}
-#musicPane{display:none;position:fixed;right:16px;bottom:64px;z-index:9998;width:360px;max-width:calc(100vw - 32px);max-height:min(70vh,520px);flex-direction:column;gap:8px;background:rgba(10,10,10,.94);border:1px solid rgba(255,255,255,.12);border-radius:12px;box-shadow:0 12px 40px rgba(0,0,0,.5);padding:12px;color:rgba(255,255,255,.85);font:13px/1.4 var(--font-main),system-ui,sans-serif;}
+#musicPane{display:none;position:fixed;right:16px;bottom:64px;z-index:9998;width:360px;max-width:calc(100vw - 32px);max-height:min(70vh,520px);flex-direction:column;gap:8px;background:#0a0a0a;border:1px solid rgba(255,255,255,.12);border-radius:12px;box-shadow:0 12px 40px rgba(0,0,0,.5);padding:12px;color:rgba(255,255,255,.85);font:13px/1.4 var(--font-main),system-ui,sans-serif;}
 #musicPane.open{display:flex;}
 #musicPane .mrow{display:flex;align-items:center;gap:6px;}
 #musicCtlRow{flex-wrap:wrap;row-gap:6px;}
@@ -7079,10 +7079,8 @@ document.addEventListener('keydown', e => {
   if (e.key === 'Escape') {
     if (settingsOpen()) { closeSettings(); return; }
     const castPanel = g('castPanel');
-    if (castPanel?.classList.contains('open')) {
-      castPanel.classList.remove('open');
-      const castButton = g('bcast');
-      (castButton?.getClientRects().length ? castButton : g('lbcast'))?.focus();
+    if (castPanel?.classList.contains('open') && typeof window.sspCloseCastPanel === 'function') {
+      window.sspCloseCastPanel();
       return;
     }
     if (watchMode) { toggleWatchMode(); return; }
@@ -8276,6 +8274,7 @@ try { initPlaylistWindowSync(); } catch (e) { console.warn('playlist window sync
   var castActive = false;
   var scanning = false;
   var scanGen = 0;
+  var panelOpener = null;
   var netFp = "";
   var lastEmpty = false;
   var skippedNotes = [];
@@ -8344,12 +8343,39 @@ try { initPlaylistWindowSync(); } catch (e) { console.warn('playlist window sync
     var n = port ? parseInt(port, 10) : null;
     return { host: host, port: n && n > 0 ? n : null, name: "TV" };
   }
-  function openPanel() {
+  function openPanel(ev) {
+    var trigger = ev && ev.currentTarget;
+    var active = document.activeElement;
+    if (trigger && (trigger.id === "bcast" || trigger.id === "lbcast")) {
+      panelOpener = trigger;
+    } else if (active && !panel.contains(active)) {
+      panelOpener = active;
+    }
     panel.classList.add("open");
     refreshFirewall();
     bindTvEncoder();
     startScan("open");
   }
+  function closePanel() {
+    if (!panel.classList.contains("open")) return;
+    panel.classList.remove("open");
+    ++scanGen;
+    scanning = false;
+    var opener = panelOpener;
+    panelOpener = null;
+    var mainButton = document.getElementById("bcast");
+    var listButton = document.getElementById("lbcast");
+    if (opener && document.contains(opener) && opener.getClientRects().length > 0) {
+      opener.focus();
+    } else if (mainButton && mainButton.getClientRects().length > 0) {
+      mainButton.focus();
+    } else if (listButton && listButton.getClientRects().length > 0) {
+      listButton.focus();
+    } else {
+      document.body.focus();
+    }
+  }
+  window.sspCloseCastPanel = closePanel;
   function bindTvEncoder() {
     var encoderEl = document.getElementById("castEncoder");
     if (!encoderEl) return;
@@ -8431,7 +8457,7 @@ try { initPlaylistWindowSync(); } catch (e) { console.warn('playlist window sync
       }
       if (fp !== netFp) {
         netFp = fp;
-        startScan("network");
+        if (panel.classList.contains("open")) startScan("network");
       } else if (panel.classList.contains("open") && lastEmpty && !scanning && !castActive) {
         if (!watchNetwork.nextEmpty || Date.now() - watchNetwork.nextEmpty > 12000) {
           watchNetwork.nextEmpty = Date.now();
@@ -8622,9 +8648,7 @@ try { initPlaylistWindowSync(); } catch (e) { console.warn('playlist window sync
   }
   document.getElementById("lbcast") && document.getElementById("lbcast").addEventListener("click", openPanel);
   document.getElementById("bcast") && document.getElementById("bcast").addEventListener("click", openPanel);
-  document.getElementById("castClose") && document.getElementById("castClose").addEventListener("click", function () {
-    panel.classList.remove("open");
-  });
+  document.getElementById("castClose") && document.getElementById("castClose").addEventListener("click", closePanel);
   document.getElementById("castRescan") && document.getElementById("castRescan").addEventListener("click", function () {
     startScan("rescan");
   });

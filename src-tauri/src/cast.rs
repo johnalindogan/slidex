@@ -10488,14 +10488,33 @@ mod tests {
             .as_ref()
             .or_else(|| snap.preferred.first())
             .expect("a home-LAN address is required to start a cast");
-        let listeners: Vec<_> = (CAST_PORT_LO..=CAST_PORT_HI)
-            .filter_map(|port| TcpListener::bind((iface.ip, port)).ok())
-            .collect();
-        let server = MediaHttp::start_lan(iface.ip).expect("bind outside the busy Cast range");
+        let mut missing: Vec<_> = (CAST_PORT_LO..=CAST_PORT_HI).collect();
+        let port_count = missing.len();
+        let mut listeners = Vec::with_capacity(port_count);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            missing.retain(|&port| match TcpListener::bind((iface.ip, port)) {
+                Ok(listener) => {
+                    listeners.push(listener);
+                    false
+                }
+                Err(_) => true,
+            });
+            if missing.is_empty() || Instant::now() >= deadline {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+
+        if !missing.is_empty() {
+            eprintln!(
+                "SKIP off-range assert: held {} of {port_count} Cast ports",
+                listeners.len()
+            );
+        }
+        let server = MediaHttp::start_lan(iface.ip).expect("bind on the home-LAN address");
         assert_eq!(server.bind_ip, iface.ip);
-        // Another test can free a range port in between. Only when this test
-        // holds the whole range is an in-range port impossible.
-        if listeners.len() == usize::from(CAST_PORT_HI - CAST_PORT_LO + 1) {
+        if missing.is_empty() {
             assert!(!(CAST_PORT_LO..=CAST_PORT_HI).contains(&server.port));
         }
         drop(listeners);
