@@ -40,8 +40,8 @@ const DISCOVER_DEFAULT_MS: u64 = 8000;
 const DISCOVER_MAX_MS: u64 = 10_000;
 /// Inbound TCP range the installer opens on Private networks. Keep in sync with
 /// `CAST_FW_TCP` in `src-tauri/windows/installer.nsi`.
-pub const CAST_PORT_LO: u16 = 47200;
-pub const CAST_PORT_HI: u16 = 47215;
+pub const CAST_PORT_LO: u16 = 30200;
+pub const CAST_PORT_HI: u16 = 30215;
 const CAST_APP_ID_PORT: u16 = 8009;
 const READ_IDLE: Duration = Duration::from_millis(350);
 /// Slice used while waiting for LAUNCH or LOAD so a PING can be answered.
@@ -846,6 +846,13 @@ fn snapshot_ifaces() -> LanSnapshot {
     }
 }
 
+#[cfg(test)]
+fn default_route_v4() -> Result<Ipv4Addr, String> {
+    // Interface snapshots can run indirectly through the Windows profile query.
+    Err("Default route probing is disabled in tests.".into())
+}
+
+#[cfg(not(test))]
 fn default_route_v4() -> Result<Ipv4Addr, String> {
     let sock = std::net::UdpSocket::bind("0.0.0.0:0").map_err(|e| e.to_string())?;
     sock.connect("8.8.8.8:80").map_err(|e| e.to_string())?;
@@ -2271,6 +2278,10 @@ impl MediaHttp {
                     .into(),
             );
         }
+        Self::start_ranged(ip)
+    }
+
+    fn start_ranged(ip: Ipv4Addr) -> Result<Self, String> {
         let server = Self::bind_on(ip, CAST_PORT_LO..=CAST_PORT_HI);
         #[cfg(test)]
         let server = server.or_else(|_| Self::bind_on(ip, [0]));
@@ -4993,6 +5004,8 @@ struct LiveSession {
 }
 
 pub struct CastState {
+    #[cfg(test)]
+    loopback: bool,
     inner: Mutex<Option<LiveSession>>,
     /// Connect failures are not stored as a session. status() still reports them.
     last_error: Mutex<Option<String>>,
@@ -5003,6 +5016,8 @@ pub struct CastState {
 impl Default for CastState {
     fn default() -> Self {
         Self {
+            #[cfg(test)]
+            loopback: false,
             inner: Mutex::new(None),
             last_error: Mutex::new(None),
             inflight: Mutex::new(None),
@@ -5030,6 +5045,13 @@ impl Drop for ClearInflight<'_> {
 }
 
 impl CastState {
+    #[cfg(test)]
+    fn loopback_for_tests() -> Self {
+        let mut state = Self::default();
+        state.loopback = true;
+        state
+    }
+
     pub fn connect(
         &self,
         host: &str,
@@ -5106,11 +5128,29 @@ impl CastState {
     ) -> Result<CastConnectInfo, String> {
         // The profile query runs on its own thread. Do not wait for it here.
         let _ = lan_category_now();
-        let (ip, port) = parse_cast_host(host, port)?;
-        let snap = snapshot_ifaces();
-        let bind = choose_bind_for_device(&snap.preferred, ip)
-            .cloned()
-            .ok_or_else(|| NO_HOME_LAN_MESSAGE.to_string())?;
+        #[cfg(test)]
+        let loopback = self.loopback;
+        let (ip, port, bind_ip) = match host {
+            #[cfg(test)]
+            host if loopback => {
+                let ip = Ipv4Addr::LOCALHOST;
+                if host.trim().parse::<Ipv4Addr>() != Ok(ip) {
+                    return Err("Test Cast sessions require 127.0.0.1.".into());
+                }
+                let port = port.unwrap_or(CAST_APP_ID_PORT);
+                if port == 0 {
+                    return Err("Cast port must be between 1 and 65535.".into());
+                }
+                (ip, port, ip)
+            }
+            host => {
+                let (ip, port) = parse_cast_host(host, port)?;
+                let snap = snapshot_ifaces();
+                let bind = choose_bind_for_device(&snap.preferred, ip)
+                    .ok_or_else(|| NO_HOME_LAN_MESSAGE.to_string())?;
+                (ip, port, bind.ip)
+            }
+        };
         // Replacing a session that was never opened is not a user Disconnect.
         self.disconnect_session()?;
 
@@ -5124,7 +5164,7 @@ impl CastState {
             error: None,
             media_kind: String::new(),
             http_port: 0,
-            bind_ip: bind.ip.to_string(),
+            bind_ip: bind_ip.to_string(),
             item_index: 0,
         }));
         let remote_event = Arc::new(Mutex::new(None));
@@ -5153,8 +5193,19 @@ impl CastState {
             .name("cast-session".into())
             .spawn(move || {
                 run_session(
-                    ip, port, friendly, bind.ip, cmd_rx, ready_tx, status_t, remote_t, cancel_t,
-                    logged_t, link_open,
+                    ip,
+                    port,
+                    friendly,
+                    bind_ip,
+                    cmd_rx,
+                    ready_tx,
+                    status_t,
+                    remote_t,
+                    cancel_t,
+                    logged_t,
+                    link_open,
+                    #[cfg(test)]
+                    loopback,
                 );
             })
             .map_err(|e| format!("cast thread: {e}"))?;
@@ -5495,10 +5546,16 @@ fn run_session(
     cancel: Arc<AtomicBool>,
     disconnect_logged: Arc<AtomicBool>,
     link_open: Option<Sender<()>>,
+    #[cfg(test)] loopback: bool,
 ) {
     // Start the profile query without waiting. A later load timeout only reads the cache.
     let _ = lan_category_now();
-    let mut http = match MediaHttp::start_lan(bind_ip) {
+    let http = match bind_ip {
+        #[cfg(test)]
+        Ipv4Addr::LOCALHOST if loopback => MediaHttp::start_ranged(Ipv4Addr::LOCALHOST),
+        ip => MediaHttp::start_lan(ip),
+    };
+    let mut http = match http {
         Ok(h) => h,
         Err(e) => {
             let _ = ready_tx.send(Err(e));
@@ -6439,7 +6496,7 @@ mod tests {
         assert!(MediaHttp::start_lan(Ipv4Addr::new(8, 8, 8, 8)).is_err());
         assert!(MediaHttp::start_lan(Ipv4Addr::new(100, 64, 0, 1)).is_err());
         assert!(MediaHttp::start_lan(Ipv4Addr::new(169, 254, 1, 1)).is_err());
-        assert!((CAST_PORT_LO..=CAST_PORT_HI).all(|p| (47200..=47215).contains(&p)));
+        assert!((CAST_PORT_LO..=CAST_PORT_HI).all(|p| (30200..=30215).contains(&p)));
         assert_eq!(CAST_PORT_HI - CAST_PORT_LO, 15);
     }
 
@@ -8461,7 +8518,7 @@ mod tests {
             "Private",
             "LocalSubnet",
             "TCP",
-            "47200-47215",
+            "30200-30215",
         );
         let mdns = fw_line(FW_MDNS_RULE, exe, "Private", "LocalSubnet", "UDP", "5353");
         let ok = parse_firewall_report(&format!("{media}\n{mdns}"), exe);
@@ -8472,7 +8529,7 @@ mod tests {
             "Private",
             "LocalSubnet",
             "TCP",
-            "47200-47215",
+            "30200-30215",
         );
         assert_eq!(
             parse_firewall_report(&format!("{prefixed}\n{mdns}"), exe).state,
@@ -8485,7 +8542,7 @@ mod tests {
             "Private",
             "LocalSubnet",
             "TCP",
-            "47200-47215",
+            "30200-30215",
         );
         assert_ne!(
             parse_firewall_report(&format!("{wrong}\n{mdns}"), exe).state,
@@ -8497,13 +8554,13 @@ mod tests {
             "Public",
             "LocalSubnet",
             "TCP",
-            "47200-47215",
+            "30200-30215",
         );
         assert_ne!(
             parse_firewall_report(&format!("{public_only}\n{mdns}"), exe).state,
             "added"
         );
-        let no_subnet = fw_line(FW_MEDIA_RULE, exe, "Private", "Any", "TCP", "47200-47215");
+        let no_subnet = fw_line(FW_MEDIA_RULE, exe, "Private", "Any", "TCP", "30200-30215");
         assert_ne!(
             parse_firewall_report(&format!("{no_subnet}\n{mdns}"), exe).state,
             "added"
@@ -8697,7 +8754,8 @@ mod tests {
 
     impl StallPeer {
         fn bind(ip: Ipv4Addr) -> Self {
-            let listener = TcpListener::bind((ip, 0)).expect("bind stalling peer");
+            assert_eq!(ip, Ipv4Addr::LOCALHOST);
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind stalling peer");
             listener.set_nonblocking(true).expect("non-blocking stall listener");
             let port = listener.local_addr().unwrap().port();
             let stop = Arc::new(AtomicBool::new(false));
@@ -9321,9 +9379,9 @@ mod tests {
         assert_eq!(unix_to_utc(0), "1970-01-01T00:00:00Z");
         assert_eq!(unix_to_utc(1_700_000_000), "2023-11-14T22:13:20Z");
         assert_eq!(
-            media_url_host("http://192.168.1.52:47200/m/0123456789abcdef0123456789abcdef/1")
+            media_url_host("http://192.168.1.52:30200/m/0123456789abcdef0123456789abcdef/1")
                 .as_deref(),
-            Some("192.168.1.52:47200")
+            Some("192.168.1.52:30200")
         );
     }
 
@@ -9455,12 +9513,12 @@ mod tests {
         assert!(path.ends_with("cast.log"));
         let dir = LogDir::new();
         let token = "0123456789abcdef0123456789abcdef";
-        let host = media_url_host(&format!("http://192.168.1.52:47200/m/{token}/1")).unwrap();
+        let host = media_url_host(&format!("http://192.168.1.52:30200/m/{token}/1")).unwrap();
         cast_log("load", &host);
-        cast_log("load", &format!("http://192.168.1.52:47200/m/{token}/1"));
+        cast_log("load", &format!("http://192.168.1.52:30200/m/{token}/1"));
         cast_log("load", r"D:\Photos\vacation.jpg");
         let text = dir.text();
-        assert!(text.contains("load 192.168.1.52:47200"), "{text}");
+        assert!(text.contains("load 192.168.1.52:30200"), "{text}");
         assert!(!text.contains(token), "{text}");
         assert!(!text.contains("vacation"), "{text}");
         assert!(text.contains("redacted"), "{text}");
@@ -9560,7 +9618,7 @@ mod tests {
         assert_eq!(link.transport_id, "transport-1");
         assert_eq!(link.session_id, "session-1");
         let token = "0123456789abcdef0123456789abcdef";
-        let url = format!("http://192.168.1.52:47200/m/{token}/1");
+        let url = format!("http://192.168.1.52:30200/m/{token}/1");
         let sid = link
             .load_url(&url, "image/jpeg", true, CastOrigin::User, 1, "photo")
             .unwrap();
@@ -9578,7 +9636,7 @@ mod tests {
         assert!(!text.contains("load-refused"), "{text}");
         let written = log.text();
         assert!(written.contains("receiver-connect receiver-0"), "{written}");
-        assert!(written.contains("load 192.168.1.52:47200"), "{written}");
+        assert!(written.contains("load 192.168.1.52:30200"), "{written}");
         assert!(written.contains("item=1 type=photo"), "{written}");
         assert!(!written.contains(token), "{written}");
         assert!(!written.contains("vacation"), "{written}");
@@ -9608,7 +9666,7 @@ mod tests {
         let mut link = CastLink::connect(ip, port).unwrap();
         link.launch_receiver().unwrap();
         let id = link.mm.generate_request_id().get();
-        let url = "http://192.168.1.52:47200/m/0123456789abcdef0123456789abcdef/2";
+        let url = "http://192.168.1.52:30200/m/0123456789abcdef0123456789abcdef/2";
         link.send_json(
             NS_MEDIA,
             "receiver-0",
@@ -9678,7 +9736,7 @@ mod tests {
         let started = Instant::now();
         let err = link
             .load_url(
-                "http://192.168.1.52:47201/m/tokentokentokentokentokentoken/3",
+                "http://192.168.1.52:30201/m/tokentokentokentokentokentoken/3",
                 "image/jpeg",
                 true,
                 CastOrigin::User,
@@ -9707,7 +9765,7 @@ mod tests {
         assert!(written.contains("playerState=none"), "{written}");
         assert!(written.contains("idleReason=none"), "{written}");
         assert!(
-            written.contains("url=http://192.168.1.52:47201/m/3?t=***"),
+            written.contains("url=http://192.168.1.52:30201/m/3?t=***"),
             "{written}"
         );
         assert!(written.contains("contentType=image/jpeg"), "{written}");
@@ -9942,7 +10000,7 @@ mod tests {
         let (ip, port) = fake.host_port();
         let mut link = CastLink::connect(ip, port).unwrap();
         link.launch_receiver().unwrap();
-        let url = "http://192.168.1.52:47200/m/0123456789abcdef0123456789abcdef/clip";
+        let url = "http://192.168.1.52:30200/m/0123456789abcdef0123456789abcdef/clip";
         let sid = link
             .load_url(url, "video/mp4", true, CastOrigin::User, 1, "video")
             .unwrap();
@@ -10048,7 +10106,7 @@ mod tests {
         let (ip, port) = fake.host_port();
         let mut link = CastLink::connect(ip, port).unwrap();
         link.launch_receiver().unwrap();
-        let url = "http://192.168.1.52:47200/m/0123456789abcdef0123456789abcdef/clip";
+        let url = "http://192.168.1.52:30200/m/0123456789abcdef0123456789abcdef/clip";
         let started = Instant::now();
         let err = link
             .load_url(url, "video/mp4", true, CastOrigin::User, 1, "video")
@@ -10101,7 +10159,7 @@ mod tests {
         let (ip, port) = fake.host_port();
         let mut link = CastLink::connect(ip, port).unwrap();
         link.launch_receiver().unwrap();
-        let url = "http://192.168.1.52:47200/m/0123456789abcdef0123456789abcdef/clip";
+        let url = "http://192.168.1.52:30200/m/0123456789abcdef0123456789abcdef/clip";
         link.load_url(url, "video/mp4", true, CastOrigin::User, 1, "video")
             .unwrap();
         let started = Instant::now();
@@ -10176,7 +10234,7 @@ mod tests {
         let (ip, port) = fake.host_port();
         let mut link = CastLink::connect(ip, port).unwrap();
         link.launch_receiver().unwrap();
-        let url = "http://192.168.1.52:47200/m/0123456789abcdef0123456789abcdef/9";
+        let url = "http://192.168.1.52:30200/m/0123456789abcdef0123456789abcdef/9";
         assert_eq!(
             link.load_url(url, "image/jpeg", true, CastOrigin::User, 1, "photo")
                 .unwrap(),
@@ -10208,7 +10266,7 @@ mod tests {
         let (ip, port) = fake.host_port();
         let mut link = CastLink::connect(ip, port).unwrap();
         link.launch_receiver().unwrap();
-        let url = "http://192.168.1.52:47200/m/0123456789abcdef0123456789abcdef/8";
+        let url = "http://192.168.1.52:30200/m/0123456789abcdef0123456789abcdef/8";
         assert_eq!(
             link.load_url(url, "video/mp4", true, CastOrigin::User, 1, "video")
                 .unwrap(),
@@ -10235,7 +10293,7 @@ mod tests {
         let (ip, port) = fake.host_port();
         let mut link = CastLink::connect(ip, port).unwrap();
         link.launch_receiver().unwrap();
-        let url = "http://192.168.1.52:47200/m/0123456789abcdef0123456789abcdef/4";
+        let url = "http://192.168.1.52:30200/m/0123456789abcdef0123456789abcdef/4";
         assert_eq!(
             link.load_url(url, "video/mp4", true, CastOrigin::User, 1, "video")
                 .unwrap(),
@@ -10282,7 +10340,7 @@ mod tests {
             assert!(line.contains("reply="), "{line}");
             assert!(line.contains("source=user"), "{line}");
         }
-        assert!(written.contains("load 192.168.1.52:47200"), "{written}");
+        assert!(written.contains("load 192.168.1.52:30200"), "{written}");
         assert!(written.contains("item=1 type=video"), "{written}");
         assert!(written.contains("reply=PAUSED"), "{written}");
         assert!(written.contains("mediaSessionId=7"), "{written}");
@@ -10308,7 +10366,7 @@ mod tests {
         let (ip, port) = fake.host_port();
         let mut link = CastLink::connect(ip, port).unwrap();
         link.launch_receiver().unwrap();
-        let url = "http://192.168.1.52:47200/m/0123456789abcdef0123456789abcdef/11";
+        let url = "http://192.168.1.52:30200/m/0123456789abcdef0123456789abcdef/11";
         assert_eq!(
             link.load_url(url, "video/mp4", true, CastOrigin::User, 1, "video")
                 .unwrap(),
@@ -10342,7 +10400,7 @@ mod tests {
         link.cancel.store(true, Ordering::SeqCst);
         let err = link
             .load_url(
-                "http://192.168.1.52:47200/m/0123456789abcdef0123456789abcdef/12",
+                "http://192.168.1.52:30200/m/0123456789abcdef0123456789abcdef/12",
                 "video/mp4",
                 true,
                 CastOrigin::Timer,
@@ -10454,15 +10512,9 @@ mod tests {
     #[test]
     fn starting_a_cast_with_no_prior_session_writes_no_disconnect_line() {
         let log = LogDir::new();
-        let snap = snapshot_ifaces();
-        let iface = snap
-            .bind
-            .clone()
-            .or_else(|| snap.preferred.first().cloned())
-            .expect("a home-LAN address is required to start a cast");
-        let state = CastState::default();
+        let state = CastState::loopback_for_tests();
         let err = state
-            .connect(&iface.ip.to_string(), Some(1), None)
+            .connect("127.0.0.1", Some(1), None)
             .expect_err("port 1 is not a cast receiver");
         assert_ne!(err, NO_HOME_LAN_MESSAGE, "{err}");
         let written = log.text();
@@ -10482,28 +10534,56 @@ mod tests {
 
     #[test]
     fn start_lan_uses_an_ephemeral_port_when_the_cast_range_is_busy() {
-        let snap = snapshot_ifaces();
-        let iface = snap
-            .bind
-            .as_ref()
-            .or_else(|| snap.preferred.first())
-            .expect("a home-LAN address is required to start a cast");
-        let listeners: Vec<_> = (CAST_PORT_LO..=CAST_PORT_HI)
-            .filter_map(|port| TcpListener::bind((iface.ip, port)).ok())
-            .collect();
-        let server = MediaHttp::start_lan(iface.ip).expect("bind outside the busy Cast range");
-        assert_eq!(server.bind_ip, iface.ip);
-        // Another test can free a range port in between. Only when this test
-        // holds the whole range is an in-range port impossible.
-        if listeners.len() == usize::from(CAST_PORT_HI - CAST_PORT_LO + 1) {
+        assert!(MediaHttp::start_lan(Ipv4Addr::LOCALHOST).is_err());
+        let mut missing: Vec<_> = (CAST_PORT_LO..=CAST_PORT_HI).collect();
+        let port_count = missing.len();
+        let mut listeners = Vec::with_capacity(port_count);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            missing.retain(|&port| match TcpListener::bind((Ipv4Addr::LOCALHOST, port)) {
+                Ok(listener) => {
+                    listeners.push(listener);
+                    false
+                }
+                Err(_) => true,
+            });
+            if missing.is_empty() || Instant::now() >= deadline {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+
+        if !missing.is_empty() {
+            eprintln!(
+                "SKIP off-range assert: held {} of {port_count} Cast ports",
+                listeners.len()
+            );
+        }
+        let server = MediaHttp::start_ranged(Ipv4Addr::LOCALHOST).expect("bind on loopback");
+        assert_eq!(server.bind_ip, Ipv4Addr::LOCALHOST);
+        if missing.is_empty() {
             assert!(!(CAST_PORT_LO..=CAST_PORT_HI).contains(&server.port));
+            eprintln!(
+                "PASS off-range assert: held {port_count} of {port_count} Cast ports, bound 127.0.0.1:{}",
+                server.port
+            );
         }
         drop(listeners);
 
         let source = include_str!("cast.rs");
         let (_, start_lan) = source.split_once("fn start_lan(").unwrap();
-        let (start_lan, _) = start_lan.split_once("fn bind_on(").unwrap();
-        let bind_paths: Vec<_> = start_lan
+        let (start_lan, start_ranged) = start_lan.split_once("fn start_ranged(").unwrap();
+        let (safety_check, after_safety_check) =
+            start_lan.split_once("if !is_safe_bind_ip(ip) {").unwrap();
+        assert!(!safety_check.contains("Self::start_ranged"));
+        let (rejection, after_rejection) = after_safety_check.split_once('}').unwrap();
+        assert!(rejection.contains("return Err("));
+        let mut after_rejection = after_rejection.trim().lines().map(str::trim);
+        assert_eq!(after_rejection.next(), Some("Self::start_ranged(ip)"));
+        assert_eq!(after_rejection.next(), Some("}"));
+        assert_eq!(after_rejection.next(), None);
+        let (start_ranged, _) = start_ranged.split_once("fn bind_on(").unwrap();
+        let bind_paths: Vec<_> = start_ranged
             .lines()
             .map(str::trim)
             .filter(|line| line.contains("Self::bind_on(") || line.starts_with("#[cfg("))
@@ -10519,23 +10599,42 @@ mod tests {
     }
 
     #[test]
+    fn tests_bind_only_loopback() {
+        let (_, tests) = include_str!("cast.rs").split_once("mod tests {").unwrap();
+        let tests: String = tests.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(!tests.contains(&format!("{}(", "snapshot_ifaces")));
+        for args in tests.split(&format!("{}(", "StallPeer::bind")).skip(1) {
+            assert!(
+                args.starts_with("Ipv4Addr::LOCALHOST)"),
+                "non-loopback StallPeer bind"
+            );
+        }
+        for bind in ["TcpListener::bind", "UdpSocket::bind"] {
+            for args in tests.split(&format!("{bind}(")).skip(1) {
+                let loopback_literal = args
+                    .strip_prefix("\"127.0.0.1:")
+                    .and_then(|args| args.split_once("\")"))
+                    .is_some_and(|(port, _)| port.parse::<u16>().is_ok());
+                assert!(
+                    args.starts_with("(Ipv4Addr::LOCALHOST,") || loopback_literal,
+                    "non-loopback {bind} in Cast tests"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn session_ready_timeout_logs_source_timeout_and_sets_status_error() {
         assert!(CastOrigin::parse("timeout").is_err());
         assert_eq!(CastOrigin::Timeout.as_str(), "timeout");
         let log = LogDir::new();
-        let snap = snapshot_ifaces();
-        let iface = snap
-            .bind
-            .clone()
-            .or_else(|| snap.preferred.first().cloned())
-            .expect("a home-LAN address is required to start a cast");
-        let peer = StallPeer::bind(iface.ip);
+        let peer = StallPeer::bind(Ipv4Addr::LOCALHOST);
         let port = peer.port;
-        let state = CastState::default();
+        let state = CastState::loopback_for_tests();
         let started = Instant::now();
         let err = state
             .connect_wait(
-                &iface.ip.to_string(),
+                "127.0.0.1",
                 Some(port),
                 None,
                 Duration::from_millis(1000),
@@ -10675,20 +10774,13 @@ mod tests {
     #[test]
     fn cancel_during_connect_resets_so_cast_can_be_retried() {
         let _log = LogDir::new();
-        let snap = snapshot_ifaces();
-        let iface = snap
-            .bind
-            .clone()
-            .or_else(|| snap.preferred.first().cloned())
-            .expect("a home-LAN address is required to start a cast");
-        let peer = StallPeer::bind(iface.ip);
+        let peer = StallPeer::bind(Ipv4Addr::LOCALHOST);
         let port = peer.port;
-        let state = Arc::new(CastState::default());
+        let state = Arc::new(CastState::loopback_for_tests());
         let state_t = Arc::clone(&state);
-        let host = iface.ip.to_string();
         let attempt = thread::spawn(move || {
             state_t.connect_wait(
-                &host,
+                "127.0.0.1",
                 Some(port),
                 Some("Living Room TV".into()),
                 Duration::from_secs(30),
@@ -10725,7 +10817,7 @@ mod tests {
 
         let retry_started = Instant::now();
         let retry = state.connect_wait(
-            &iface.ip.to_string(),
+            "127.0.0.1",
             Some(port),
             Some("Living Room TV".into()),
             Duration::from_millis(1000),
@@ -10759,9 +10851,9 @@ mod tests {
         let (ip, port) = fake.host_port();
         let mut link = CastLink::connect(ip, port).unwrap();
         link.launch_receiver().unwrap();
-        let photo1 = "http://192.168.1.52:47200/m/0123456789abcdef0123456789abcdef/photo-1";
-        let video = "http://192.168.1.52:47200/m/0123456789abcdef0123456789abcdef/video-2";
-        let photo3 = "http://192.168.1.52:47200/m/0123456789abcdef0123456789abcdef/photo-3";
+        let photo1 = "http://192.168.1.52:30200/m/0123456789abcdef0123456789abcdef/photo-1";
+        let video = "http://192.168.1.52:30200/m/0123456789abcdef0123456789abcdef/video-2";
+        let photo3 = "http://192.168.1.52:30200/m/0123456789abcdef0123456789abcdef/photo-3";
         let (_remote, mut flags) = session_after_load("still");
         let sid = link
             .load_url(photo1, "image/jpeg", true, CastOrigin::User, 1, "photo")
@@ -10870,7 +10962,7 @@ mod tests {
             &link,
             &mut flags,
             Ok(Successor {
-                url: "http://192.168.1.52:47200/m/0123456789abcdef0123456789abcdef/photo-3"
+                url: "http://192.168.1.52:30200/m/0123456789abcdef0123456789abcdef/photo-3"
                     .into(),
                 content_type: "image/jpeg".into(),
                 item: 3,
@@ -10908,8 +11000,8 @@ mod tests {
         let (ip, port) = fake.host_port();
         let mut link = CastLink::connect(ip, port).unwrap();
         link.launch_receiver().unwrap();
-        let video = "http://192.168.1.52:47200/m/0123456789abcdef0123456789abcdef/video-2";
-        let photo3 = "http://192.168.1.52:47200/m/0123456789abcdef0123456789abcdef/photo-3";
+        let video = "http://192.168.1.52:30200/m/0123456789abcdef0123456789abcdef/video-2";
+        let photo3 = "http://192.168.1.52:30200/m/0123456789abcdef0123456789abcdef/photo-3";
         let (_remote, mut flags) = session_after_load("video");
         let sid = link
             .load_url(video, "video/mp4", true, CastOrigin::User, 2, "video")
@@ -10972,8 +11064,8 @@ mod tests {
         let (ip, port) = fake.host_port();
         let mut link = CastLink::connect(ip, port).unwrap();
         link.launch_receiver().unwrap();
-        let photo1 = "http://192.168.1.52:47200/m/0123456789abcdef0123456789abcdef/photo-1";
-        let photo2 = "http://192.168.1.52:47200/m/0123456789abcdef0123456789abcdef/photo-2";
+        let photo1 = "http://192.168.1.52:30200/m/0123456789abcdef0123456789abcdef/photo-1";
+        let photo2 = "http://192.168.1.52:30200/m/0123456789abcdef0123456789abcdef/photo-2";
         let (remote, mut flags) = session_after_load("still");
         let sid = link
             .load_url(photo1, "image/jpeg", true, CastOrigin::User, 1, "photo")
@@ -11049,8 +11141,8 @@ mod tests {
         let (ip, port) = fake.host_port();
         let mut link = CastLink::connect(ip, port).unwrap();
         link.launch_receiver().unwrap();
-        let photo1 = "http://192.168.1.52:47200/m/0123456789abcdef0123456789abcdef/photo-1";
-        let photo2 = "http://192.168.1.52:47200/m/0123456789abcdef0123456789abcdef/photo-2";
+        let photo1 = "http://192.168.1.52:30200/m/0123456789abcdef0123456789abcdef/photo-1";
+        let photo2 = "http://192.168.1.52:30200/m/0123456789abcdef0123456789abcdef/photo-2";
         let (remote, mut flags) = session_after_load("still");
         let sid = link
             .load_url(photo1, "image/jpeg", true, CastOrigin::User, 1, "photo")
@@ -11141,8 +11233,8 @@ mod tests {
         let (ip, port) = fake.host_port();
         let mut link = CastLink::connect(ip, port).unwrap();
         link.launch_receiver().unwrap();
-        let video = "http://192.168.1.52:47200/m/0123456789abcdef0123456789abcdef/video-1";
-        let photo2 = "http://192.168.1.52:47200/m/0123456789abcdef0123456789abcdef/photo-2";
+        let video = "http://192.168.1.52:30200/m/0123456789abcdef0123456789abcdef/video-1";
+        let photo2 = "http://192.168.1.52:30200/m/0123456789abcdef0123456789abcdef/photo-2";
         let (_remote, mut flags) = session_after_load("video");
         flags.slideshow_playing = true;
         let sid = link
@@ -11214,9 +11306,9 @@ mod tests {
         let (ip, port) = fake.host_port();
         let mut link = CastLink::connect(ip, port).unwrap();
         link.launch_receiver().unwrap();
-        let photo1 = "http://192.168.1.52:47200/m/0123456789abcdef0123456789abcdef/photo-1";
-        let video = "http://192.168.1.52:47200/m/0123456789abcdef0123456789abcdef/video-2";
-        let photo3 = "http://192.168.1.52:47200/m/0123456789abcdef0123456789abcdef/photo-3";
+        let photo1 = "http://192.168.1.52:30200/m/0123456789abcdef0123456789abcdef/photo-1";
+        let video = "http://192.168.1.52:30200/m/0123456789abcdef0123456789abcdef/video-2";
+        let photo3 = "http://192.168.1.52:30200/m/0123456789abcdef0123456789abcdef/photo-3";
         let (remote, mut flags) = session_after_load("still");
         flags.slideshow_playing = false;
         let sid = link
@@ -11442,18 +11534,18 @@ mod tests {
             Ok(_) => panic!("item 0 is not a playlist index"),
         }
         let unknown = load_log_detail(
-            "192.168.1.52:47200",
+            "192.168.1.52:30200",
             2,
             "user",
             0,
             "photo",
-            "http://192.168.1.52:47200/m/0123456789abcdef0123456789abcdef/9",
+            "http://192.168.1.52:30200/m/0123456789abcdef0123456789abcdef/9",
             "image/jpeg",
             "reply=7",
         );
         assert!(unknown.contains("item=?"), "{unknown}");
         assert!(
-            unknown.contains("url=http://192.168.1.52:47200/m/9?t=***"),
+            unknown.contains("url=http://192.168.1.52:30200/m/9?t=***"),
             "{unknown}"
         );
         assert!(unknown.contains("contentType=image/jpeg"), "{unknown}");
@@ -11469,7 +11561,7 @@ mod tests {
             remote_event: None,
             error: None,
             media_kind: "still".into(),
-            http_port: 47200,
+            http_port: 30200,
             bind_ip: "192.168.1.49".into(),
             item_index: 1,
         });
