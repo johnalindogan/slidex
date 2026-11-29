@@ -846,6 +846,13 @@ fn snapshot_ifaces() -> LanSnapshot {
     }
 }
 
+#[cfg(test)]
+fn default_route_v4() -> Result<Ipv4Addr, String> {
+    // Interface snapshots can run indirectly through the Windows profile query.
+    Err("Default route probing is disabled in tests.".into())
+}
+
+#[cfg(not(test))]
 fn default_route_v4() -> Result<Ipv4Addr, String> {
     let sock = std::net::UdpSocket::bind("0.0.0.0:0").map_err(|e| e.to_string())?;
     sock.connect("8.8.8.8:80").map_err(|e| e.to_string())?;
@@ -2271,6 +2278,10 @@ impl MediaHttp {
                     .into(),
             );
         }
+        Self::start_ranged(ip)
+    }
+
+    fn start_ranged(ip: Ipv4Addr) -> Result<Self, String> {
         let server = Self::bind_on(ip, CAST_PORT_LO..=CAST_PORT_HI);
         #[cfg(test)]
         let server = server.or_else(|_| Self::bind_on(ip, [0]));
@@ -4993,6 +5004,8 @@ struct LiveSession {
 }
 
 pub struct CastState {
+    #[cfg(test)]
+    loopback: bool,
     inner: Mutex<Option<LiveSession>>,
     /// Connect failures are not stored as a session. status() still reports them.
     last_error: Mutex<Option<String>>,
@@ -5003,6 +5016,8 @@ pub struct CastState {
 impl Default for CastState {
     fn default() -> Self {
         Self {
+            #[cfg(test)]
+            loopback: false,
             inner: Mutex::new(None),
             last_error: Mutex::new(None),
             inflight: Mutex::new(None),
@@ -5030,6 +5045,13 @@ impl Drop for ClearInflight<'_> {
 }
 
 impl CastState {
+    #[cfg(test)]
+    fn loopback_for_tests() -> Self {
+        let mut state = Self::default();
+        state.loopback = true;
+        state
+    }
+
     pub fn connect(
         &self,
         host: &str,
@@ -5106,11 +5128,29 @@ impl CastState {
     ) -> Result<CastConnectInfo, String> {
         // The profile query runs on its own thread. Do not wait for it here.
         let _ = lan_category_now();
-        let (ip, port) = parse_cast_host(host, port)?;
-        let snap = snapshot_ifaces();
-        let bind = choose_bind_for_device(&snap.preferred, ip)
-            .cloned()
-            .ok_or_else(|| NO_HOME_LAN_MESSAGE.to_string())?;
+        #[cfg(test)]
+        let loopback = self.loopback;
+        let (ip, port, bind_ip) = match host {
+            #[cfg(test)]
+            host if loopback => {
+                let ip = Ipv4Addr::LOCALHOST;
+                if host.trim().parse::<Ipv4Addr>() != Ok(ip) {
+                    return Err("Test Cast sessions require 127.0.0.1.".into());
+                }
+                let port = port.unwrap_or(CAST_APP_ID_PORT);
+                if port == 0 {
+                    return Err("Cast port must be between 1 and 65535.".into());
+                }
+                (ip, port, ip)
+            }
+            host => {
+                let (ip, port) = parse_cast_host(host, port)?;
+                let snap = snapshot_ifaces();
+                let bind = choose_bind_for_device(&snap.preferred, ip)
+                    .ok_or_else(|| NO_HOME_LAN_MESSAGE.to_string())?;
+                (ip, port, bind.ip)
+            }
+        };
         // Replacing a session that was never opened is not a user Disconnect.
         self.disconnect_session()?;
 
@@ -5124,7 +5164,7 @@ impl CastState {
             error: None,
             media_kind: String::new(),
             http_port: 0,
-            bind_ip: bind.ip.to_string(),
+            bind_ip: bind_ip.to_string(),
             item_index: 0,
         }));
         let remote_event = Arc::new(Mutex::new(None));
@@ -5153,8 +5193,19 @@ impl CastState {
             .name("cast-session".into())
             .spawn(move || {
                 run_session(
-                    ip, port, friendly, bind.ip, cmd_rx, ready_tx, status_t, remote_t, cancel_t,
-                    logged_t, link_open,
+                    ip,
+                    port,
+                    friendly,
+                    bind_ip,
+                    cmd_rx,
+                    ready_tx,
+                    status_t,
+                    remote_t,
+                    cancel_t,
+                    logged_t,
+                    link_open,
+                    #[cfg(test)]
+                    loopback,
                 );
             })
             .map_err(|e| format!("cast thread: {e}"))?;
@@ -5495,10 +5546,16 @@ fn run_session(
     cancel: Arc<AtomicBool>,
     disconnect_logged: Arc<AtomicBool>,
     link_open: Option<Sender<()>>,
+    #[cfg(test)] loopback: bool,
 ) {
     // Start the profile query without waiting. A later load timeout only reads the cache.
     let _ = lan_category_now();
-    let mut http = match MediaHttp::start_lan(bind_ip) {
+    let http = match bind_ip {
+        #[cfg(test)]
+        Ipv4Addr::LOCALHOST if loopback => MediaHttp::start_ranged(Ipv4Addr::LOCALHOST),
+        ip => MediaHttp::start_lan(ip),
+    };
+    let mut http = match http {
         Ok(h) => h,
         Err(e) => {
             let _ = ready_tx.send(Err(e));
@@ -8697,7 +8754,8 @@ mod tests {
 
     impl StallPeer {
         fn bind(ip: Ipv4Addr) -> Self {
-            let listener = TcpListener::bind((ip, 0)).expect("bind stalling peer");
+            assert_eq!(ip, Ipv4Addr::LOCALHOST);
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind stalling peer");
             listener.set_nonblocking(true).expect("non-blocking stall listener");
             let port = listener.local_addr().unwrap().port();
             let stop = Arc::new(AtomicBool::new(false));
@@ -10454,15 +10512,9 @@ mod tests {
     #[test]
     fn starting_a_cast_with_no_prior_session_writes_no_disconnect_line() {
         let log = LogDir::new();
-        let snap = snapshot_ifaces();
-        let iface = snap
-            .bind
-            .clone()
-            .or_else(|| snap.preferred.first().cloned())
-            .expect("a home-LAN address is required to start a cast");
-        let state = CastState::default();
+        let state = CastState::loopback_for_tests();
         let err = state
-            .connect(&iface.ip.to_string(), Some(1), None)
+            .connect("127.0.0.1", Some(1), None)
             .expect_err("port 1 is not a cast receiver");
         assert_ne!(err, NO_HOME_LAN_MESSAGE, "{err}");
         let written = log.text();
@@ -10482,18 +10534,13 @@ mod tests {
 
     #[test]
     fn start_lan_uses_an_ephemeral_port_when_the_cast_range_is_busy() {
-        let snap = snapshot_ifaces();
-        let iface = snap
-            .bind
-            .as_ref()
-            .or_else(|| snap.preferred.first())
-            .expect("a home-LAN address is required to start a cast");
+        assert!(MediaHttp::start_lan(Ipv4Addr::LOCALHOST).is_err());
         let mut missing: Vec<_> = (CAST_PORT_LO..=CAST_PORT_HI).collect();
         let port_count = missing.len();
         let mut listeners = Vec::with_capacity(port_count);
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
-            missing.retain(|&port| match TcpListener::bind((iface.ip, port)) {
+            missing.retain(|&port| match TcpListener::bind((Ipv4Addr::LOCALHOST, port)) {
                 Ok(listener) => {
                     listeners.push(listener);
                     false
@@ -10512,17 +10559,31 @@ mod tests {
                 listeners.len()
             );
         }
-        let server = MediaHttp::start_lan(iface.ip).expect("bind on the home-LAN address");
-        assert_eq!(server.bind_ip, iface.ip);
+        let server = MediaHttp::start_ranged(Ipv4Addr::LOCALHOST).expect("bind on loopback");
+        assert_eq!(server.bind_ip, Ipv4Addr::LOCALHOST);
         if missing.is_empty() {
             assert!(!(CAST_PORT_LO..=CAST_PORT_HI).contains(&server.port));
+            eprintln!(
+                "PASS off-range assert: held {port_count} of {port_count} Cast ports, bound 127.0.0.1:{}",
+                server.port
+            );
         }
         drop(listeners);
 
         let source = include_str!("cast.rs");
         let (_, start_lan) = source.split_once("fn start_lan(").unwrap();
-        let (start_lan, _) = start_lan.split_once("fn bind_on(").unwrap();
-        let bind_paths: Vec<_> = start_lan
+        let (start_lan, start_ranged) = start_lan.split_once("fn start_ranged(").unwrap();
+        let (safety_check, after_safety_check) =
+            start_lan.split_once("if !is_safe_bind_ip(ip) {").unwrap();
+        assert!(!safety_check.contains("Self::start_ranged"));
+        let (rejection, after_rejection) = after_safety_check.split_once('}').unwrap();
+        assert!(rejection.contains("return Err("));
+        let mut after_rejection = after_rejection.trim().lines().map(str::trim);
+        assert_eq!(after_rejection.next(), Some("Self::start_ranged(ip)"));
+        assert_eq!(after_rejection.next(), Some("}"));
+        assert_eq!(after_rejection.next(), None);
+        let (start_ranged, _) = start_ranged.split_once("fn bind_on(").unwrap();
+        let bind_paths: Vec<_> = start_ranged
             .lines()
             .map(str::trim)
             .filter(|line| line.contains("Self::bind_on(") || line.starts_with("#[cfg("))
@@ -10538,23 +10599,42 @@ mod tests {
     }
 
     #[test]
+    fn tests_bind_only_loopback() {
+        let (_, tests) = include_str!("cast.rs").split_once("mod tests {").unwrap();
+        let tests: String = tests.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(!tests.contains(&format!("{}(", "snapshot_ifaces")));
+        for args in tests.split(&format!("{}(", "StallPeer::bind")).skip(1) {
+            assert!(
+                args.starts_with("Ipv4Addr::LOCALHOST)"),
+                "non-loopback StallPeer bind"
+            );
+        }
+        for bind in ["TcpListener::bind", "UdpSocket::bind"] {
+            for args in tests.split(&format!("{bind}(")).skip(1) {
+                let loopback_literal = args
+                    .strip_prefix("\"127.0.0.1:")
+                    .and_then(|args| args.split_once("\")"))
+                    .is_some_and(|(port, _)| port.parse::<u16>().is_ok());
+                assert!(
+                    args.starts_with("(Ipv4Addr::LOCALHOST,") || loopback_literal,
+                    "non-loopback {bind} in Cast tests"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn session_ready_timeout_logs_source_timeout_and_sets_status_error() {
         assert!(CastOrigin::parse("timeout").is_err());
         assert_eq!(CastOrigin::Timeout.as_str(), "timeout");
         let log = LogDir::new();
-        let snap = snapshot_ifaces();
-        let iface = snap
-            .bind
-            .clone()
-            .or_else(|| snap.preferred.first().cloned())
-            .expect("a home-LAN address is required to start a cast");
-        let peer = StallPeer::bind(iface.ip);
+        let peer = StallPeer::bind(Ipv4Addr::LOCALHOST);
         let port = peer.port;
-        let state = CastState::default();
+        let state = CastState::loopback_for_tests();
         let started = Instant::now();
         let err = state
             .connect_wait(
-                &iface.ip.to_string(),
+                "127.0.0.1",
                 Some(port),
                 None,
                 Duration::from_millis(1000),
@@ -10694,20 +10774,13 @@ mod tests {
     #[test]
     fn cancel_during_connect_resets_so_cast_can_be_retried() {
         let _log = LogDir::new();
-        let snap = snapshot_ifaces();
-        let iface = snap
-            .bind
-            .clone()
-            .or_else(|| snap.preferred.first().cloned())
-            .expect("a home-LAN address is required to start a cast");
-        let peer = StallPeer::bind(iface.ip);
+        let peer = StallPeer::bind(Ipv4Addr::LOCALHOST);
         let port = peer.port;
-        let state = Arc::new(CastState::default());
+        let state = Arc::new(CastState::loopback_for_tests());
         let state_t = Arc::clone(&state);
-        let host = iface.ip.to_string();
         let attempt = thread::spawn(move || {
             state_t.connect_wait(
-                &host,
+                "127.0.0.1",
                 Some(port),
                 Some("Living Room TV".into()),
                 Duration::from_secs(30),
@@ -10744,7 +10817,7 @@ mod tests {
 
         let retry_started = Instant::now();
         let retry = state.connect_wait(
-            &iface.ip.to_string(),
+            "127.0.0.1",
             Some(port),
             Some("Living Room TV".into()),
             Duration::from_millis(1000),
