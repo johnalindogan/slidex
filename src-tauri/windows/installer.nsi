@@ -114,8 +114,8 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
  RequestExecutionLevel user
 !endif
 
-; Cast media server listens on TCP 47200-47215. Keep in sync with CAST_PORT_LO/HI in src/cast.rs.
-!define CAST_FW_TCP "47200-47215"
+; Cast media server listens on TCP 30200-30215. Keep in sync with CAST_PORT_LO/HI in src/cast.rs.
+!define CAST_FW_TCP "30200-30215"
 !define CAST_FW_UDP "5353"
 !define CAST_FW_MEDIA_NAME "SlideX Cast media (Private)"
 !define CAST_FW_MDNS_NAME "SlideX Cast mDNS (Private)"

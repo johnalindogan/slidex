@@ -400,7 +400,7 @@ function assertPlainQuotes(label, params, instDir, binary) {
     if (!params.includes(piece)) fail(`${label} missing ${piece}`);
   }
   if (label === 'install') {
-    if (!params.includes('localport=47200-47215')) fail('install missing TCP range');
+    if (!params.includes('localport=30200-30215')) fail('install missing TCP range');
     if (!params.includes('localport=5353')) fail('install missing UDP port');
     if (!params.includes('profile=private')) fail('install missing private profile');
     const localSubnet = params.split('remoteip=localsubnet').length - 1;
@@ -562,7 +562,7 @@ function runFixture(sysDir, exePath, records) {
         '-MdnsName',
         'SlideX Cast mDNS (Private)',
         '-TcpPorts',
-        '47200-47215',
+        '30200-30215',
         '-UdpPort',
         '5353',
         '-Fixture',
@@ -590,7 +590,7 @@ function ruleRecord(program, profile, remote) {
     localport,
   });
   return [
-    row('SlideX Cast media (Private)', 'TCP', '47200-47215'),
+    row('SlideX Cast media (Private)', 'TCP', '30200-30215'),
     row('SlideX Cast mDNS (Private)', 'UDP', '5353'),
   ];
 }

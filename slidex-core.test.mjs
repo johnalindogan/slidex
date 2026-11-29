@@ -1530,7 +1530,7 @@ test('the cast banner follows status immediately and shows Paused', () => {
 
 test('the missing firewall rules message is shown before the panel opens', async () => {
   const html = fs.readFileSync(new URL('./SlideShowPro.html', import.meta.url), 'utf8');
-  const sentence = 'No Private inbound rule for slideshowpro.exe. Cast needs TCP 47200-47215 and UDP 5353 on private networks. Re-run the installer and accept the Windows prompt.';
+  const sentence = 'No Private inbound rule for slideshowpro.exe. Cast needs TCP 30200-30215 and UDP 5353 on private networks. Re-run the installer and accept the Windows prompt.';
   const markup = html.slice(html.indexOf('id="castFirewall"'), html.indexOf('id="castFirewall"') + 400);
   assert.match(markup, new RegExp(sentence.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
   const refresh = html.slice(html.indexOf('function refreshFirewall'), html.indexOf('function watchNetwork'));
@@ -1545,7 +1545,7 @@ test('the missing firewall rules message is shown before the panel opens', async
     call() {
       return Promise.resolve({
         state: 'added',
-        detail: 'Private firewall rules are installed for slideshowpro.exe: TCP 47200-47215 and UDP 5353.'
+        detail: 'Private firewall rules are installed for slideshowpro.exe: TCP 30200-30215 and UDP 5353.'
       });
     }
   };
@@ -1553,7 +1553,7 @@ test('the missing firewall rules message is shown before the panel opens', async
   await Promise.resolve();
   assert.equal(
     sandbox.firewallEl.textContent,
-    'Private firewall rules are installed for slideshowpro.exe: TCP 47200-47215 and UDP 5353.'
+    'Private firewall rules are installed for slideshowpro.exe: TCP 30200-30215 and UDP 5353.'
   );
   sandbox.firewallEl.textContent = sentence;
   sandbox.call = () => Promise.resolve({ state: 'present', detail: '' });

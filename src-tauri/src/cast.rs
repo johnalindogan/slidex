@@ -40,8 +40,8 @@ const DISCOVER_DEFAULT_MS: u64 = 8000;
 const DISCOVER_MAX_MS: u64 = 10_000;
 /// Inbound TCP range the installer opens on Private networks. Keep in sync with
 /// `CAST_FW_TCP` in `src-tauri/windows/installer.nsi`.
-pub const CAST_PORT_LO: u16 = 47200;
-pub const CAST_PORT_HI: u16 = 47215;
+pub const CAST_PORT_LO: u16 = 30200;
+pub const CAST_PORT_HI: u16 = 30215;
 const CAST_APP_ID_PORT: u16 = 8009;
 const READ_IDLE: Duration = Duration::from_millis(350);
 /// Slice used while waiting for LAUNCH or LOAD so a PING can be answered.
@@ -6439,7 +6439,7 @@ mod tests {
         assert!(MediaHttp::start_lan(Ipv4Addr::new(8, 8, 8, 8)).is_err());
         assert!(MediaHttp::start_lan(Ipv4Addr::new(100, 64, 0, 1)).is_err());
         assert!(MediaHttp::start_lan(Ipv4Addr::new(169, 254, 1, 1)).is_err());
-        assert!((CAST_PORT_LO..=CAST_PORT_HI).all(|p| (47200..=47215).contains(&p)));
+        assert!((CAST_PORT_LO..=CAST_PORT_HI).all(|p| (30200..=30215).contains(&p)));
         assert_eq!(CAST_PORT_HI - CAST_PORT_LO, 15);
     }
 
@@ -8461,7 +8461,7 @@ mod tests {
             "Private",
             "LocalSubnet",
             "TCP",
-            "47200-47215",
+            "30200-30215",
         );
         let mdns = fw_line(FW_MDNS_RULE, exe, "Private", "LocalSubnet", "UDP", "5353");
         let ok = parse_firewall_report(&format!("{media}\n{mdns}"), exe);
@@ -8472,7 +8472,7 @@ mod tests {
             "Private",
             "LocalSubnet",
             "TCP",
-            "47200-47215",
+            "30200-30215",
         );
         assert_eq!(
             parse_firewall_report(&format!("{prefixed}\n{mdns}"), exe).state,
@@ -8485,7 +8485,7 @@ mod tests {
             "Private",
             "LocalSubnet",
             "TCP",
-            "47200-47215",
+            "30200-30215",
         );
         assert_ne!(
             parse_firewall_report(&format!("{wrong}\n{mdns}"), exe).state,
@@ -8497,13 +8497,13 @@ mod tests {
             "Public",
             "LocalSubnet",
             "TCP",
-            "47200-47215",
+            "30200-30215",
         );
         assert_ne!(
             parse_firewall_report(&format!("{public_only}\n{mdns}"), exe).state,
             "added"
         );
-        let no_subnet = fw_line(FW_MEDIA_RULE, exe, "Private", "Any", "TCP", "47200-47215");
+        let no_subnet = fw_line(FW_MEDIA_RULE, exe, "Private", "Any", "TCP", "30200-30215");
         assert_ne!(
             parse_firewall_report(&format!("{no_subnet}\n{mdns}"), exe).state,
             "added"
@@ -9321,9 +9321,9 @@ mod tests {
         assert_eq!(unix_to_utc(0), "1970-01-01T00:00:00Z");
         assert_eq!(unix_to_utc(1_700_000_000), "2023-11-14T22:13:20Z");
         assert_eq!(
-            media_url_host("http://192.168.1.52:47200/m/0123456789abcdef0123456789abcdef/1")
+            media_url_host("http://192.168.1.52:30200/m/0123456789abcdef0123456789abcdef/1")
                 .as_deref(),
-            Some("192.168.1.52:47200")
+            Some("192.168.1.52:30200")
         );
     }
 
@@ -9455,12 +9455,12 @@ mod tests {
         assert!(path.ends_with("cast.log"));
         let dir = LogDir::new();
         let token = "0123456789abcdef0123456789abcdef";
-        let host = media_url_host(&format!("http://192.168.1.52:47200/m/{token}/1")).unwrap();
+        let host = media_url_host(&format!("http://192.168.1.52:30200/m/{token}/1")).unwrap();
         cast_log("load", &host);
-        cast_log("load", &format!("http://192.168.1.52:47200/m/{token}/1"));
+        cast_log("load", &format!("http://192.168.1.52:30200/m/{token}/1"));
         cast_log("load", r"D:\Photos\vacation.jpg");
         let text = dir.text();
-        assert!(text.contains("load 192.168.1.52:47200"), "{text}");
+        assert!(text.contains("load 192.168.1.52:30200"), "{text}");
         assert!(!text.contains(token), "{text}");
         assert!(!text.contains("vacation"), "{text}");
         assert!(text.contains("redacted"), "{text}");
@@ -9560,7 +9560,7 @@ mod tests {
         assert_eq!(link.transport_id, "transport-1");
         assert_eq!(link.session_id, "session-1");
         let token = "0123456789abcdef0123456789abcdef";
-        let url = format!("http://192.168.1.52:47200/m/{token}/1");
+        let url = format!("http://192.168.1.52:30200/m/{token}/1");
         let sid = link
             .load_url(&url, "image/jpeg", true, CastOrigin::User, 1, "photo")
             .unwrap();
@@ -9578,7 +9578,7 @@ mod tests {
         assert!(!text.contains("load-refused"), "{text}");
         let written = log.text();
         assert!(written.contains("receiver-connect receiver-0"), "{written}");
-        assert!(written.contains("load 192.168.1.52:47200"), "{written}");
+        assert!(written.contains("load 192.168.1.52:30200"), "{written}");
         assert!(written.contains("item=1 type=photo"), "{written}");
         assert!(!written.contains(token), "{written}");
         assert!(!written.contains("vacation"), "{written}");
@@ -9608,7 +9608,7 @@ mod tests {
         let mut link = CastLink::connect(ip, port).unwrap();
         link.launch_receiver().unwrap();
         let id = link.mm.generate_request_id().get();
-        let url = "http://192.168.1.52:47200/m/0123456789abcdef0123456789abcdef/2";
+        let url = "http://192.168.1.52:30200/m/0123456789abcdef0123456789abcdef/2";
         link.send_json(
             NS_MEDIA,
             "receiver-0",
@@ -9678,7 +9678,7 @@ mod tests {
         let started = Instant::now();
         let err = link
             .load_url(
-                "http://192.168.1.52:47201/m/tokentokentokentokentokentoken/3",
+                "http://192.168.1.52:30201/m/tokentokentokentokentokentoken/3",
                 "image/jpeg",
                 true,
                 CastOrigin::User,
@@ -9707,7 +9707,7 @@ mod tests {
         assert!(written.contains("playerState=none"), "{written}");
         assert!(written.contains("idleReason=none"), "{written}");
         assert!(
-            written.contains("url=http://192.168.1.52:47201/m/3?t=***"),
+            written.contains("url=http://192.168.1.52:30201/m/3?t=***"),
             "{written}"
         );
         assert!(written.contains("contentType=image/jpeg"), "{written}");
@@ -9942,7 +9942,7 @@ mod tests {
         let (ip, port) = fake.host_port();
         let mut link = CastLink::connect(ip, port).unwrap();
         link.launch_receiver().unwrap();
-        let url = "http://192.168.1.52:47200/m/0123456789abcdef0123456789abcdef/clip";
+        let url = "http://192.168.1.52:30200/m/0123456789abcdef0123456789abcdef/clip";
         let sid = link
             .load_url(url, "video/mp4", true, CastOrigin::User, 1, "video")
             .unwrap();
@@ -10048,7 +10048,7 @@ mod tests {
         let (ip, port) = fake.host_port();
         let mut link = CastLink::connect(ip, port).unwrap();
         link.launch_receiver().unwrap();
-        let url = "http://192.168.1.52:47200/m/0123456789abcdef0123456789abcdef/clip";
+        let url = "http://192.168.1.52:30200/m/0123456789abcdef0123456789abcdef/clip";
         let started = Instant::now();
         let err = link
             .load_url(url, "video/mp4", true, CastOrigin::User, 1, "video")
@@ -10101,7 +10101,7 @@ mod tests {
         let (ip, port) = fake.host_port();
         let mut link = CastLink::connect(ip, port).unwrap();
         link.launch_receiver().unwrap();
-        let url = "http://192.168.1.52:47200/m/0123456789abcdef0123456789abcdef/clip";
+        let url = "http://192.168.1.52:30200/m/0123456789abcdef0123456789abcdef/clip";
         link.load_url(url, "video/mp4", true, CastOrigin::User, 1, "video")
             .unwrap();
         let started = Instant::now();
@@ -10176,7 +10176,7 @@ mod tests {
         let (ip, port) = fake.host_port();
         let mut link = CastLink::connect(ip, port).unwrap();
         link.launch_receiver().unwrap();
-        let url = "http://192.168.1.52:47200/m/0123456789abcdef0123456789abcdef/9";
+        let url = "http://192.168.1.52:30200/m/0123456789abcdef0123456789abcdef/9";
         assert_eq!(
             link.load_url(url, "image/jpeg", true, CastOrigin::User, 1, "photo")
                 .unwrap(),
@@ -10208,7 +10208,7 @@ mod tests {
         let (ip, port) = fake.host_port();
         let mut link = CastLink::connect(ip, port).unwrap();
         link.launch_receiver().unwrap();
-        let url = "http://192.168.1.52:47200/m/0123456789abcdef0123456789abcdef/8";
+        let url = "http://192.168.1.52:30200/m/0123456789abcdef0123456789abcdef/8";
         assert_eq!(
             link.load_url(url, "video/mp4", true, CastOrigin::User, 1, "video")
                 .unwrap(),
@@ -10235,7 +10235,7 @@ mod tests {
         let (ip, port) = fake.host_port();
         let mut link = CastLink::connect(ip, port).unwrap();
         link.launch_receiver().unwrap();
-        let url = "http://192.168.1.52:47200/m/0123456789abcdef0123456789abcdef/4";
+        let url = "http://192.168.1.52:30200/m/0123456789abcdef0123456789abcdef/4";
         assert_eq!(
             link.load_url(url, "video/mp4", true, CastOrigin::User, 1, "video")
                 .unwrap(),
@@ -10282,7 +10282,7 @@ mod tests {
             assert!(line.contains("reply="), "{line}");
             assert!(line.contains("source=user"), "{line}");
         }
-        assert!(written.contains("load 192.168.1.52:47200"), "{written}");
+        assert!(written.contains("load 192.168.1.52:30200"), "{written}");
         assert!(written.contains("item=1 type=video"), "{written}");
         assert!(written.contains("reply=PAUSED"), "{written}");
         assert!(written.contains("mediaSessionId=7"), "{written}");
@@ -10308,7 +10308,7 @@ mod tests {
         let (ip, port) = fake.host_port();
         let mut link = CastLink::connect(ip, port).unwrap();
         link.launch_receiver().unwrap();
-        let url = "http://192.168.1.52:47200/m/0123456789abcdef0123456789abcdef/11";
+        let url = "http://192.168.1.52:30200/m/0123456789abcdef0123456789abcdef/11";
         assert_eq!(
             link.load_url(url, "video/mp4", true, CastOrigin::User, 1, "video")
                 .unwrap(),
@@ -10342,7 +10342,7 @@ mod tests {
         link.cancel.store(true, Ordering::SeqCst);
         let err = link
             .load_url(
-                "http://192.168.1.52:47200/m/0123456789abcdef0123456789abcdef/12",
+                "http://192.168.1.52:30200/m/0123456789abcdef0123456789abcdef/12",
                 "video/mp4",
                 true,
                 CastOrigin::Timer,
@@ -10778,9 +10778,9 @@ mod tests {
         let (ip, port) = fake.host_port();
         let mut link = CastLink::connect(ip, port).unwrap();
         link.launch_receiver().unwrap();
-        let photo1 = "http://192.168.1.52:47200/m/0123456789abcdef0123456789abcdef/photo-1";
-        let video = "http://192.168.1.52:47200/m/0123456789abcdef0123456789abcdef/video-2";
-        let photo3 = "http://192.168.1.52:47200/m/0123456789abcdef0123456789abcdef/photo-3";
+        let photo1 = "http://192.168.1.52:30200/m/0123456789abcdef0123456789abcdef/photo-1";
+        let video = "http://192.168.1.52:30200/m/0123456789abcdef0123456789abcdef/video-2";
+        let photo3 = "http://192.168.1.52:30200/m/0123456789abcdef0123456789abcdef/photo-3";
         let (_remote, mut flags) = session_after_load("still");
         let sid = link
             .load_url(photo1, "image/jpeg", true, CastOrigin::User, 1, "photo")
@@ -10889,7 +10889,7 @@ mod tests {
             &link,
             &mut flags,
             Ok(Successor {
-                url: "http://192.168.1.52:47200/m/0123456789abcdef0123456789abcdef/photo-3"
+                url: "http://192.168.1.52:30200/m/0123456789abcdef0123456789abcdef/photo-3"
                     .into(),
                 content_type: "image/jpeg".into(),
                 item: 3,
@@ -10927,8 +10927,8 @@ mod tests {
         let (ip, port) = fake.host_port();
         let mut link = CastLink::connect(ip, port).unwrap();
         link.launch_receiver().unwrap();
-        let video = "http://192.168.1.52:47200/m/0123456789abcdef0123456789abcdef/video-2";
-        let photo3 = "http://192.168.1.52:47200/m/0123456789abcdef0123456789abcdef/photo-3";
+        let video = "http://192.168.1.52:30200/m/0123456789abcdef0123456789abcdef/video-2";
+        let photo3 = "http://192.168.1.52:30200/m/0123456789abcdef0123456789abcdef/photo-3";
         let (_remote, mut flags) = session_after_load("video");
         let sid = link
             .load_url(video, "video/mp4", true, CastOrigin::User, 2, "video")
@@ -10991,8 +10991,8 @@ mod tests {
         let (ip, port) = fake.host_port();
         let mut link = CastLink::connect(ip, port).unwrap();
         link.launch_receiver().unwrap();
-        let photo1 = "http://192.168.1.52:47200/m/0123456789abcdef0123456789abcdef/photo-1";
-        let photo2 = "http://192.168.1.52:47200/m/0123456789abcdef0123456789abcdef/photo-2";
+        let photo1 = "http://192.168.1.52:30200/m/0123456789abcdef0123456789abcdef/photo-1";
+        let photo2 = "http://192.168.1.52:30200/m/0123456789abcdef0123456789abcdef/photo-2";
         let (remote, mut flags) = session_after_load("still");
         let sid = link
             .load_url(photo1, "image/jpeg", true, CastOrigin::User, 1, "photo")
@@ -11068,8 +11068,8 @@ mod tests {
         let (ip, port) = fake.host_port();
         let mut link = CastLink::connect(ip, port).unwrap();
         link.launch_receiver().unwrap();
-        let photo1 = "http://192.168.1.52:47200/m/0123456789abcdef0123456789abcdef/photo-1";
-        let photo2 = "http://192.168.1.52:47200/m/0123456789abcdef0123456789abcdef/photo-2";
+        let photo1 = "http://192.168.1.52:30200/m/0123456789abcdef0123456789abcdef/photo-1";
+        let photo2 = "http://192.168.1.52:30200/m/0123456789abcdef0123456789abcdef/photo-2";
         let (remote, mut flags) = session_after_load("still");
         let sid = link
             .load_url(photo1, "image/jpeg", true, CastOrigin::User, 1, "photo")
@@ -11160,8 +11160,8 @@ mod tests {
         let (ip, port) = fake.host_port();
         let mut link = CastLink::connect(ip, port).unwrap();
         link.launch_receiver().unwrap();
-        let video = "http://192.168.1.52:47200/m/0123456789abcdef0123456789abcdef/video-1";
-        let photo2 = "http://192.168.1.52:47200/m/0123456789abcdef0123456789abcdef/photo-2";
+        let video = "http://192.168.1.52:30200/m/0123456789abcdef0123456789abcdef/video-1";
+        let photo2 = "http://192.168.1.52:30200/m/0123456789abcdef0123456789abcdef/photo-2";
         let (_remote, mut flags) = session_after_load("video");
         flags.slideshow_playing = true;
         let sid = link
@@ -11233,9 +11233,9 @@ mod tests {
         let (ip, port) = fake.host_port();
         let mut link = CastLink::connect(ip, port).unwrap();
         link.launch_receiver().unwrap();
-        let photo1 = "http://192.168.1.52:47200/m/0123456789abcdef0123456789abcdef/photo-1";
-        let video = "http://192.168.1.52:47200/m/0123456789abcdef0123456789abcdef/video-2";
-        let photo3 = "http://192.168.1.52:47200/m/0123456789abcdef0123456789abcdef/photo-3";
+        let photo1 = "http://192.168.1.52:30200/m/0123456789abcdef0123456789abcdef/photo-1";
+        let video = "http://192.168.1.52:30200/m/0123456789abcdef0123456789abcdef/video-2";
+        let photo3 = "http://192.168.1.52:30200/m/0123456789abcdef0123456789abcdef/photo-3";
         let (remote, mut flags) = session_after_load("still");
         flags.slideshow_playing = false;
         let sid = link
@@ -11461,18 +11461,18 @@ mod tests {
             Ok(_) => panic!("item 0 is not a playlist index"),
         }
         let unknown = load_log_detail(
-            "192.168.1.52:47200",
+            "192.168.1.52:30200",
             2,
             "user",
             0,
             "photo",
-            "http://192.168.1.52:47200/m/0123456789abcdef0123456789abcdef/9",
+            "http://192.168.1.52:30200/m/0123456789abcdef0123456789abcdef/9",
             "image/jpeg",
             "reply=7",
         );
         assert!(unknown.contains("item=?"), "{unknown}");
         assert!(
-            unknown.contains("url=http://192.168.1.52:47200/m/9?t=***"),
+            unknown.contains("url=http://192.168.1.52:30200/m/9?t=***"),
             "{unknown}"
         );
         assert!(unknown.contains("contentType=image/jpeg"), "{unknown}");
@@ -11488,7 +11488,7 @@ mod tests {
             remote_event: None,
             error: None,
             media_kind: "still".into(),
-            http_port: 47200,
+            http_port: 30200,
             bind_ip: "192.168.1.49".into(),
             item_index: 1,
         });
