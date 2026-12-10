@@ -5917,6 +5917,26 @@ test('0.1.24 N5: Esc closes an open Cast panel even when the Cast script left no
   assert.equal(watchToggles, 0);
 });
 
+test('0.1.24 M-pane: the Music pane sits above the control bar', () => {
+  const html = batchHtml();
+  const place = batchSlice(html, 'function placePane()', 'function openPane(open)');
+  assert.match(html, /if \(want\) \{ placePane\(\); render\(\); \}/);
+  assert.match(place, /window\.addEventListener\('resize', placePaneIfOpen\);/);
+  const run = (bar, innerHeight) => {
+    const pane = { style: { bottom: '64px' }, classList: { contains: () => true } };
+    const sandbox = { pane, el: () => bar, window: { innerHeight, addEventListener() {} } };
+    vm.runInNewContext(place.replace(/window\.addEventListener[^\n]*\n/, '') .replace(/if \(typeof ResizeObserver[^]*$/, '') + '\nplacePane();', sandbox);
+    return pane.style.bottom;
+  };
+  // 1024x640 with the Media Manager closed: the bar spans 527-576, so the pane bottom is 8 px above it.
+  assert.equal(run({ getBoundingClientRect: () => ({ top: 527, height: 49 }) }, 640), '121px');
+  // Media Manager open: the bar moves up and the pane follows.
+  assert.equal(run({ getBoundingClientRect: () => ({ top: 271, height: 49 }) }, 640), '377px');
+  // Controls hidden (welcome screen, watch mode): the CSS default is used.
+  assert.equal(run({ getBoundingClientRect: () => ({ top: 0, height: 0 }) }, 640), '');
+  assert.equal(run(null, 640), '');
+});
+
 test('0.1.23 watchNetwork skips a scan while the Cast panel is closed', () => {
   const html = batchHtml();
   const watch = batchSlice(html, 'function watchNetwork()', 'function currentSkipped()');
