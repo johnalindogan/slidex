@@ -5937,6 +5937,15 @@ test('0.1.24 M-pane: the Music pane sits above the control bar', () => {
   assert.equal(run(null, 640), '');
 });
 
+test('0.1.24 S1: the silent installer treats status=partial like nomatch', () => {
+  const run = spawnSync(process.execPath, [fileURLToPath(new URL('./scripts/cast-firewall-commands.mjs', import.meta.url)), '--check'], { encoding: 'utf8' });
+  assert.equal(run.status, 0, run.stderr + run.stdout);
+  assert.match(run.stdout, /CAST_FIREWALL_SILENT_PARTIAL=skipped_silent/);
+  const nsi = fs.readFileSync(new URL('./src-tauri/windows/installer.nsi', import.meta.url), 'utf8');
+  const silent = nsi.slice(nsi.indexOf('cast_fw_need_add:'), nsi.indexOf('cast_fw_elevate:'));
+  assert.match(silent, /status=nomatch[^]*status=partial[^]*status=check_failed/);
+});
+
 test('0.1.23 watchNetwork skips a scan while the Cast panel is closed', () => {
   const html = batchHtml();
   const watch = batchSlice(html, 'function watchNetwork()', 'function currentSkipped()');
