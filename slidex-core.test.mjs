@@ -1541,6 +1541,7 @@ test('the missing firewall rules message is shown before the panel opens', async
   assert.match(refresh, /status=present/);
   const sandbox = {
     Promise,
+    panel: { classList: { contains: () => true } },
     firewallEl: { textContent: sentence },
     call() {
       return Promise.resolve({
@@ -5713,7 +5714,7 @@ test('0.1.22 cast panel uses the bundled font', () => {
 
 test('0.1.23 Esc closes the Cast panel between Settings and watch mode', () => {
   const html = batchHtml();
-  assert.match(html, /if \(e\.key === 'Escape'\) \{\s*if \(settingsOpen\(\)\) \{ closeSettings\(\); return; \}\s*const castPanel = g\('castPanel'\);\s*if \(castPanel\?\.classList\.contains\('open'\) && typeof window\.sspCloseCastPanel === 'function'\) \{\s*window\.sspCloseCastPanel\(\);\s*return;\s*\}\s*if \(watchMode\) \{ toggleWatchMode\(\); return; \}/);
+  assert.match(html, /if \(e\.key === 'Escape'\) \{\s*if \(settingsOpen\(\)\) \{ closeSettings\(\); return; \}\s*const castPanel = g\('castPanel'\);\s*if \(castPanel\?\.classList\.contains\('open'\)\) \{\s*(?:\/\*[^]*?\*\/\s*)?if \(typeof window\.sspCloseCastPanel === 'function'\) window\.sspCloseCastPanel\(\);\s*else castPanel\.classList\.remove\('open'\);\s*return;\s*\}\s*if \(watchMode\) \{ toggleWatchMode\(\); return; \}/);
 });
 
 test('0.1.23 Cast close stops the scan and Esc uses the same close function', () => {
@@ -5724,7 +5725,7 @@ test('0.1.23 Cast close stops the scan and Esc uses the same close function', ()
   assert.match(close, /window\.sspCloseCastPanel = closePanel;/);
   assert.match(cast, /getElementById\("castClose"\)\.addEventListener\("click", closePanel\);/);
   const escape = batchSlice(html, "if (e.key === 'Escape') {\n    if (settingsOpen())", "if (g('ctrls-overflow')");
-  assert.match(escape, /window\.sspCloseCastPanel\(\);\s*return;\s*\}\s*if \(watchMode\)/);
+  assert.match(escape, /window\.sspCloseCastPanel\(\);\s*else castPanel\.classList\.remove\('open'\);\s*return;\s*\}\s*if \(watchMode\)/);
 });
 
 test('0.1.23 Cast close returns focus to the opener', () => {
@@ -5735,7 +5736,185 @@ test('0.1.23 Cast close returns focus to the opener', () => {
   const close = batchSlice(html, 'function closePanel()', 'function bindTvEncoder()');
   assert.match(close, /var opener = panelOpener;/);
   assert.match(close, /var mainButton = document\.getElementById\("bcast"\);\s*var listButton = document\.getElementById\("lbcast"\);/);
-  assert.match(close, /if \(opener && document\.contains\(opener\) && opener\.getClientRects\(\)\.length > 0\) \{\s*opener\.focus\(\);\s*\} else if \(mainButton && mainButton\.getClientRects\(\)\.length > 0\) \{\s*mainButton\.focus\(\);\s*\} else if \(listButton && listButton\.getClientRects\(\)\.length > 0\) \{\s*listButton\.focus\(\);\s*\} else \{\s*document\.body\.focus\(\);/);
+  assert.match(close, /if \(opener && document\.contains\(opener\) && opener\.getClientRects\(\)\.length > 0\) \{\s*opener\.focus\(\);\s*\} else if \(mainButton && mainButton\.getClientRects\(\)\.length > 0\) \{\s*mainButton\.focus\(\);\s*\} else if \(listButton && listButton\.getClientRects\(\)\.length > 0\) \{\s*listButton\.focus\(\);\s*\} else \{\s*(?:\/\*[^]*?\*\/\s*)?var focused = document\.activeElement;\s*if \(focused && focused !== document\.body && typeof focused\.blur === "function"\) focused\.blur\(\);\s*\}/);
+  assert.doesNotMatch(close, /document\.body\.focus\(\)/);
+});
+
+// Run the real Cast panel script (initCast) against small DOM stubs. Each cast_* command waits on a
+// promise the test settles, so a result can land after the panel was closed.
+function castPanelRuntime() {
+  const html = batchHtml();
+  const script = batchSlice(html, '(function initCast() {', '</script>');
+  const pending = [];
+  const calls = [];
+  const els = new Map();
+  let activeElement = null;
+  const makeEl = (id) => {
+    const open = new Set();
+    const el = {
+      id,
+      textContent: '',
+      set innerHTML(_html) { this.children.length = 0; },
+      get innerHTML() { return ''; },
+      value: '',
+      selectedIndex: -1,
+      hidden: false,
+      children: [],
+      classList: {
+        add: (c) => open.add(c),
+        remove: (c) => open.delete(c),
+        contains: (c) => open.has(c),
+        toggle: (c, on) => { if (on) open.add(c); else open.delete(c); },
+      },
+      focusCount: 0,
+      focus() { this.focusCount++; activeElement = this; },
+      blur() { if (activeElement === this) activeElement = null; },
+      getClientRects() { return this.hidden ? [] : [{}]; },
+      contains: () => false,
+      appendChild(child) { this.children.push(child); return child; },
+      querySelector: () => null,
+      setAttribute() {},
+      getAttribute: () => null,
+      addEventListener(type, fn) { (this.handlers ||= {})[type] = fn; },
+    };
+    return el;
+  };
+  const getEl = (id) => { if (!els.has(id)) els.set(id, makeEl(id)); return els.get(id); };
+  const sandbox = {
+    console, Promise, Date, Math, String, Number, Object, Array, JSON, parseInt,
+    setTimeout: () => 0, clearTimeout() {}, setInterval: () => 0, clearInterval() {},
+    document: {
+      getElementById: getEl,
+      createElement: () => makeEl('created'),
+      contains: (node) => els.get(node && node.id) === node,
+      get activeElement() { return activeElement; },
+      body: makeEl('body'),
+    },
+    sspIsTauri: () => true,
+    tauriInvoke(cmd, args) {
+      calls.push(cmd);
+      return new Promise((resolve, reject) => pending.push({ cmd, args, resolve, reject }));
+    },
+  };
+  sandbox.window = sandbox;
+  sandbox.window.SlideXCore = undefined;
+  vm.runInNewContext(script, sandbox, { filename: 'initCast.js' });
+  return {
+    sandbox, calls, getEl,
+    pendingFor: (cmd) => pending.filter((p) => p.cmd === cmd),
+    async tick() { for (let i = 0; i < 5; i++) await Promise.resolve(); },
+  };
+}
+
+test('0.1.24 rv1: a cast_discover result that lands after Close is dropped, and reopening rescans', async () => {
+  const rt = castPanelRuntime();
+  const panel = rt.getEl('castPanel');
+  const select = rt.getEl('castDevice');
+  const status = rt.getEl('castStatus');
+  const opener = rt.getEl('bcast');
+  const open = () => opener.handlers.click({ currentTarget: opener });
+
+  open();
+  assert.ok(panel.classList.contains('open'));
+  assert.equal(rt.pendingFor('cast_discover').length, 1, 'opening starts one scan');
+  const lookingText = status.textContent;
+  assert.match(lookingText, /Looking for a TV/);
+
+  rt.getEl('castClose').handlers.click();
+  assert.ok(!panel.classList.contains('open'));
+  assert.equal(opener.focusCount, 1, 'focus goes back to the opener');
+
+  // The scan finishes after Close: a TV is found, but nothing may be written.
+  assert.equal(select.children[0].textContent, '(scanning…)');
+  const before = { options: select.children.length, status: status.textContent };
+  rt.pendingFor('cast_discover')[0].resolve({ devices: [{ name: 'Test TV', host: '192.0.2.10', port: 8009 }], diagnostic: 'Found 1 TV(s).' });
+  await rt.tick();
+  assert.equal(select.children.length, before.options, 'late result must not fill the device list');
+  assert.equal(select.children[0].textContent, '(scanning…)', 'late result must not replace the list');
+  assert.equal(status.textContent, before.status, 'late result must not change the status text');
+
+  // Reopen: a new scan starts (the late one did not leave the panel "scanning").
+  open();
+  assert.equal(rt.pendingFor('cast_discover').length, 2, 'reopening starts a second scan');
+  assert.match(status.textContent, /Looking for a TV/);
+  rt.pendingFor('cast_discover')[1].resolve({ devices: [{ name: 'Test TV', host: '192.0.2.10', port: 8009 }], diagnostic: 'Found 1 TV(s).' });
+  await rt.tick();
+  assert.equal(status.textContent, 'Found 1 TV(s).', 'the scan of the reopened panel is applied');
+  assert.equal(select.children.length, 1);
+  assert.match(select.children[0].textContent, /Test TV/);
+});
+
+test('0.1.24 rv2: late firewall and encoder results after Close change nothing', async () => {
+  const rt = castPanelRuntime();
+  const panel = rt.getEl('castPanel');
+  const firewall = rt.getEl('castFirewall');
+  const encoder = rt.getEl('castEncoder');
+  encoder.querySelector = (selector) => (selector.includes('h264_nvenc') ? {} : null);
+  encoder.value = 'libx264';
+  const sentence = 'No Private inbound rule for slideshowpro.exe.';
+  firewall.textContent = sentence;
+  const opener = rt.getEl('bcast');
+
+  opener.handlers.click({ currentTarget: opener });
+  rt.getEl('castClose').handlers.click();
+  assert.ok(!panel.classList.contains('open'));
+
+  rt.pendingFor('cast_firewall_status')[0].resolve({ state: 'added', detail: 'Rules are installed.' });
+  rt.pendingFor('cast_get_tv_encoder')[0].resolve('h264_nvenc');
+  await rt.tick();
+  assert.equal(firewall.textContent, sentence, 'a late firewall result must not rewrite the text');
+  assert.equal(encoder.value, 'libx264', 'a late encoder result must not change the select');
+
+  // While the panel is open, the same results still apply.
+  opener.handlers.click({ currentTarget: opener });
+  rt.pendingFor('cast_firewall_status')[1].resolve({ state: 'added', detail: 'Rules are installed.' });
+  rt.pendingFor('cast_get_tv_encoder')[1].resolve('h264_nvenc');
+  await rt.tick();
+  assert.equal(firewall.textContent, 'Rules are installed.');
+  assert.equal(encoder.value, 'h264_nvenc');
+});
+
+test('0.1.24 N4: with no visible opener, Close drops focus instead of calling body.focus()', () => {
+  const rt = castPanelRuntime();
+  const panel = rt.getEl('castPanel');
+  const opener = rt.getEl('bcast');
+  const list = rt.getEl('lbcast');
+  opener.handlers.click({ currentTarget: opener });
+  opener.hidden = true;
+  list.hidden = true;
+  const inside = rt.getEl('castHost');
+  inside.focus();
+  rt.getEl('castClose').handlers.click();
+  assert.ok(!panel.classList.contains('open'));
+  assert.equal(opener.focusCount, 0);
+  assert.equal(list.focusCount, 0);
+  assert.equal(rt.sandbox.document.activeElement, null, 'focus left the hidden panel');
+});
+
+test('0.1.24 N5: Esc closes an open Cast panel even when the Cast script left no close function', () => {
+  const html = batchHtml();
+  const escape = batchSlice(html, "if (e.key === 'Escape') {\n    if (settingsOpen())", "if (g('ctrls-overflow')");
+  const classes = new Set(['open']);
+  let watchToggles = 0;
+  const run = (closeFn) => {
+    classes.add('open');
+    const sandbox = {
+      e: { key: 'Escape' },
+      settingsOpen: () => false,
+      g: () => ({ classList: { contains: (c) => classes.has(c), remove: (c) => classes.delete(c) } }),
+      window: { sspCloseCastPanel: closeFn },
+      watchMode: true,
+      toggleWatchMode: () => { watchToggles++; },
+    };
+    vm.runInNewContext('(function () {' + escape + '}})()', sandbox);
+  };
+  run(undefined);
+  assert.ok(!classes.has('open'), 'the panel closed');
+  assert.equal(watchToggles, 0, 'Esc did not fall through to watch mode');
+  let closed = 0;
+  run(() => { closed++; classes.delete('open'); });
+  assert.equal(closed, 1, 'the normal close function still runs first');
+  assert.equal(watchToggles, 0);
 });
 
 test('0.1.23 watchNetwork skips a scan while the Cast panel is closed', () => {
