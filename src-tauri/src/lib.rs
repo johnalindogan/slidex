@@ -1003,13 +1003,18 @@ mod slidex_store_tests {
 
     #[test]
     fn second_launch_forwards_open_with_paths_and_drops_the_exe() {
+        // A file URL needs a drive letter to map to a path on Windows.
+        #[cfg(windows)]
+        let file_url = "file:///C:/tmp/other.png";
+        #[cfg(not(windows))]
+        let file_url = "file:///tmp/other.png";
         let files = parse_launch_arg_list([
             r"C:\Program Files\SlideX\slideshowpro.exe",
             r"C:\Photos\Beach.jpg",
             "--flag",
             r"D:\clip.mp4",
             "notes.txt",
-            "file:///tmp/other.png",
+            file_url,
         ]);
         assert_eq!(files.len(), 3);
         let shown: Vec<String> = files.iter().map(|p| p.to_string_lossy().into_owned()).collect();

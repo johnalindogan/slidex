@@ -7079,8 +7079,10 @@ document.addEventListener('keydown', e => {
   if (e.key === 'Escape') {
     if (settingsOpen()) { closeSettings(); return; }
     const castPanel = g('castPanel');
-    if (castPanel?.classList.contains('open') && typeof window.sspCloseCastPanel === 'function') {
-      window.sspCloseCastPanel();
+    if (castPanel?.classList.contains('open')) {
+      /* If the Cast script failed to start there is no close function: close the panel here so Esc never falls through to watch mode. */
+      if (typeof window.sspCloseCastPanel === 'function') window.sspCloseCastPanel();
+      else castPanel.classList.remove('open');
       return;
     }
     if (watchMode) { toggleWatchMode(); return; }
@@ -8372,7 +8374,9 @@ try { initPlaylistWindowSync(); } catch (e) { console.warn('playlist window sync
     } else if (listButton && listButton.getClientRects().length > 0) {
       listButton.focus();
     } else {
-      document.body.focus();
+      /* No visible opener: drop focus from whatever sat inside the hidden panel (body.focus() does nothing without a tabindex). */
+      var focused = document.activeElement;
+      if (focused && focused !== document.body && typeof focused.blur === "function") focused.blur();
     }
   }
   window.sspCloseCastPanel = closePanel;
@@ -8380,6 +8384,7 @@ try { initPlaylistWindowSync(); } catch (e) { console.warn('playlist window sync
     var encoderEl = document.getElementById("castEncoder");
     if (!encoderEl) return;
     call("cast_get_tv_encoder").then(function (name) {
+      if (!panel.classList.contains("open")) return;
       name = String(name || "libx264");
       if (encoderEl.querySelector('option[value="' + name + '"]')) encoderEl.value = name;
     }).catch(function () {});
@@ -8431,6 +8436,7 @@ try { initPlaylistWindowSync(); } catch (e) { console.warn('playlist window sync
   function refreshFirewall() {
     if (!firewallEl) return;
     call("cast_firewall_status").then(function (fw) {
+      if (!panel.classList.contains("open")) return;
       var state = String((fw && fw.state) || "").toLowerCase();
       var detail = String((fw && fw.detail) || "");
       var blob = state + "\n" + detail.toLowerCase();
@@ -9280,11 +9286,26 @@ try { initPlaylistWindowSync(); } catch (e) { console.warn('playlist window sync
     }));
   };
 
+  /* Keep the pane just above the control bar. The CSS bottom (64px) only clears a collapsed Media Manager,
+     so at 1024x640 the pane covered the Music, Cast, Settings and Tools buttons. With the controls hidden
+     (welcome screen, watch mode) the bar has no box and the CSS default stays. */
+  function placePane() {
+    var bar = el('ctrls');
+    var box = bar && bar.getBoundingClientRect ? bar.getBoundingClientRect() : null;
+    if (!box || !(box.height > 0)) { pane.style.bottom = ''; return; }
+    pane.style.bottom = Math.max(16, Math.round(window.innerHeight - box.top + 8)) + 'px';
+  }
+  function placePaneIfOpen() { if (pane.classList.contains('open')) placePane(); }
+  window.addEventListener('resize', placePaneIfOpen);
+  if (typeof ResizeObserver === 'function') {
+    var paneWatch = new ResizeObserver(placePaneIfOpen);
+    ['ctrls', 'media-dock'].forEach(function (id) { var node = el(id); if (node) paneWatch.observe(node); });
+  }
   function openPane(open) {
     var want = open === undefined ? !pane.classList.contains('open') : !!open;
     pane.classList.toggle('open', want);
     btn.setAttribute('aria-expanded', want ? 'true' : 'false');
-    if (want) render();
+    if (want) { placePane(); render(); }
   }
   function blurAfter(fn) { return function (e) { fn(e); if (this && this.blur) this.blur(); }; }
   btn.onclick = blurAfter(function () { openPane(); });

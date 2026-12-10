@@ -674,6 +674,9 @@ function assertSilentSkipsElevation(installBody) {
   const silentSlice = installBody.slice(silentAt, elevateAt);
   if (/ExecShell|runas/i.test(silentSlice)) fail('silent branch contains an elevation attempt');
   if (!silentSlice.includes('status=nomatch')) fail('silent skip does not check status=nomatch');
+  if (!silentSlice.includes('status=partial')) {
+    fail('silent skip does not check status=partial (an upgrade from 0.1.22 reports partial)');
+  }
   if (!silentSlice.includes('status=check_failed')) {
     fail('silent pre-check with neither match nor nomatch does not write status=check_failed');
   }
@@ -693,7 +696,72 @@ function assertSilentSkipsElevation(installBody) {
   if (head.includes('Delete "$1"') || head.includes('Delete "$INSTDIR\\cast-firewall.txt"')) {
     fail('CastFirewallInstall deletes cast-firewall.txt before the new status exists');
   }
+  assertSilentOutcomes(installBody);
   console.log('CAST_FIREWALL_SILENT_NO_ELEVATION=ok');
+}
+
+// Walk the silent branch of CastFirewallInstall for one pre-check output, the way NSIS would.
+// It only understands the few instructions that appear between cast_fw_need_add and cast_fw_elevate.
+// Returns { status, elevated }: the status text the branch writes, and whether it reaches the elevated command.
+function runSilentBranch(installBody, precheckOutput) {
+  const lines = installBody.split('\n').map((l) => l.trim()).filter((l) => l && !l.startsWith(';'));
+  const start = lines.indexOf('cast_fw_need_add:');
+  if (start < 0) fail('cast_fw_need_add label not found');
+  const code = [];
+  const labels = new Map();
+  for (const line of lines.slice(start)) {
+    if (/^[A-Za-z_][A-Za-z0-9_]*:$/.test(line)) labels.set(line.slice(0, -1), code.length);
+    else code.push(line);
+  }
+  const jump = (target, pc) => (/^\+\d+$/.test(target) ? pc + Number(target.slice(1)) : labels.get(target));
+  let pc = 0;
+  let r0 = '';
+  let status = null;
+  for (let steps = 0; steps < 200 && pc !== undefined && pc < code.length; steps++) {
+    const line = code[pc];
+    let m;
+    if ((m = line.match(/^IfSilent\s+(\S+)\s+(\S+)$/))) {
+      pc = jump(m[1], pc); // the installer is silent here
+    } else if ((m = line.match(/^\$\{StrLoc\}\s+\$0\s+\$R5\s+"([^"]*)"\s+">"$/))) {
+      const at = precheckOutput.indexOf(m[1]);
+      r0 = at < 0 ? '' : String(at);
+      pc += 1;
+    } else if ((m = line.match(/^StrCmp\s+\$0\s+""\s+(\S+)(?:\s+(\S+))?$/))) {
+      if (r0 === '') pc = jump(m[1], pc);
+      else pc = m[2] === undefined ? pc + 1 : jump(m[2], pc);
+    } else if ((m = line.match(/^FileWrite\s+\$2\s+"(status=[a-z_]+)/))) {
+      status = m[1];
+      pc += 1;
+    } else if ((m = line.match(/^Goto\s+(\S+)$/))) {
+      if (m[1] === 'cast_fw_install_end') return { status, elevated: false };
+      pc = jump(m[1], pc);
+    } else if (/^(FileOpen|FileClose|!insertmacro|DetailPrint)\b/.test(line)) {
+      pc += 1;
+    } else {
+      fail(`silent-branch walker does not understand: ${line}`);
+    }
+    if (pc === labels.get('cast_fw_elevate')) return { status, elevated: true };
+  }
+  fail(`silent-branch walker did not finish for ${JSON.stringify(precheckOutput)}`);
+}
+
+// A silent install must never elevate and must write skipped_silent for nomatch and partial.
+// partial is the normal result after an upgrade from 0.1.22 (mDNS rule matches, old TCP range does not).
+function assertSilentOutcomes(installBody) {
+  const cases = [
+    ['nomatch', 'status=nomatch\r\n', 'status=skipped_silent'],
+    ['nomatch with app rule', 'status=nomatch\r\napp_rule=allow\r\n', 'status=skipped_silent'],
+    ['partial (upgrade from 0.1.22)', 'status=partial\r\n', 'status=skipped_silent'],
+    ['partial with app rule', 'status=partial\r\napp_rule=allow\r\n', 'status=skipped_silent'],
+    ['empty output', '', 'status=check_failed'],
+    ['unknown output', 'status=banana\r\n', 'status=check_failed'],
+  ];
+  for (const [label, output, expect] of cases) {
+    const got = runSilentBranch(installBody, output);
+    if (got.elevated) fail(`silent ${label}: the branch reaches the elevated command`);
+    if (got.status !== expect) fail(`silent ${label}: expected ${expect}, got ${got.status}`);
+  }
+  console.log('CAST_FIREWALL_SILENT_PARTIAL=skipped_silent');
 }
 
 // os.tmpdir() on the GitHub runner is an 8.3 path (C:\Users\RUNNER~1\...).
@@ -818,6 +886,10 @@ if (process.platform === 'win32') {
     protocol,
     localport: 'Any',
   }));
+  // An upgrade from 0.1.22: the mDNS rule still matches, the TCP rule is on the old 47200-47215 range.
+  const upgradeRecords = ruleRecord(apostrophe, 'Private', 'LocalSubnet');
+  upgradeRecords[0].localport = '47200-47215';
+  assertFixture('upgrade from 0.1.22', runFixture(sysDir, apostrophe, upgradeRecords), 'status=partial');
   const appOnly = runFixture(sysDir, apostrophe, promptRule(apostrophe, 'Allow'));
   assertFixture('windows prompt rule', appOnly, 'status=nomatch');
   assertFixture('windows prompt rule', appOnly, 'app_rule=allow');

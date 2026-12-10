@@ -2282,6 +2282,8 @@ impl MediaHttp {
     }
 
     fn start_ranged(ip: Ipv4Addr) -> Result<Self, String> {
+        // Release builds return the bind result as is. Only test builds add the port-0 fallback below.
+        #![allow(clippy::let_and_return)]
         let server = Self::bind_on(ip, CAST_PORT_LO..=CAST_PORT_HI);
         #[cfg(test)]
         let server = server.or_else(|_| Self::bind_on(ip, [0]));
