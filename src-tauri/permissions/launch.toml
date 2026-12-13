@@ -104,6 +104,11 @@ description = "Allow mDNS discovery of Chromecast / Google TV devices on LAN"
 commands.allow = ["cast_discover"]
 
 [[permission]]
+identifier = "allow-cast-discover-cancel"
+description = "Allow stopping a running Cast scan when the Cast panel is closed"
+commands.allow = ["cast_discover_cancel"]
+
+[[permission]]
 identifier = "allow-cast-network-fingerprint"
 description = "Allow reading the home-LAN adapter fingerprint so Cast can rescan when it changes"
 commands.allow = ["cast_network_fingerprint"]

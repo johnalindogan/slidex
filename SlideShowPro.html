@@ -8359,10 +8359,13 @@ try { initPlaylistWindowSync(); } catch (e) { console.warn('playlist window sync
     startScan("open");
   }
   function closePanel() {
+    var wasScanning = scanning;
     if (!panel.classList.contains("open")) return;
     panel.classList.remove("open");
     ++scanGen;
     scanning = false;
+    /* Stop the Rust scan too (up to 10 s). Its late result would be ignored anyway; this frees the mDNS socket. */
+    if (wasScanning) call("cast_discover_cancel").catch(function () {});
     var opener = panelOpener;
     panelOpener = null;
     var mainButton = document.getElementById("bcast");

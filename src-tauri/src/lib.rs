@@ -1240,6 +1240,14 @@ fn cast_discover(timeout_ms: Option<u64>) -> Result<cast::CastDiscoverResult, St
     cast::discover_devices(timeout_ms)
 }
 
+/// Sync on purpose: it only bumps a counter. Running on the main thread means it takes effect
+/// before a later `cast_discover` starts, so closing and reopening the panel cannot cancel the
+/// new scan.
+#[tauri::command]
+fn cast_discover_cancel() {
+    cast::cancel_discover();
+}
+
 /// `async`: reads the adapters on a worker thread, never the main thread.
 #[tauri::command(async)]
 fn cast_network_fingerprint() -> Result<String, String> {
@@ -1472,6 +1480,7 @@ pub fn run() {
             delete_named_playlist,
             paths_exist,
             cast_discover,
+            cast_discover_cancel,
             cast_network_fingerprint,
             cast_connect,
             cast_cancel_connect,

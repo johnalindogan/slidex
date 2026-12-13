@@ -11,7 +11,7 @@ use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -38,6 +38,7 @@ mod tv_copy;
 const CAST_SERVICE: &str = "_googlecast._tcp.local.";
 const DISCOVER_DEFAULT_MS: u64 = 8000;
 const DISCOVER_MAX_MS: u64 = 10_000;
+const DISCOVER_STOPPED: &str = "Scan stopped.";
 /// Inbound TCP range the installer opens on Private networks. Keep in sync with
 /// `CAST_FW_TCP` in `src-tauri/windows/installer.nsi`.
 pub const CAST_PORT_LO: u16 = 30200;
@@ -901,9 +902,26 @@ fn empty_discover(
     }
 }
 
-/// Discover Cast receivers. Returns within the timeout (hard cap 10s, always under 15s).
+/// Bumped by [`cancel_discover`]. A running scan remembers the value it started with and
+/// stops early when the value changes. A scan that starts after the bump is not affected.
+static DISCOVER_CANCEL_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Stop every scan that is running now (the Cast panel was closed). Cheap and safe to call
+/// at any time. The scan returns within one poll step (250 ms) with an empty result that
+/// the page ignores.
+pub fn cancel_discover() {
+    DISCOVER_CANCEL_GEN.fetch_add(1, Ordering::SeqCst);
+}
+
+fn discover_cancelled(started_at: u64) -> bool {
+    DISCOVER_CANCEL_GEN.load(Ordering::SeqCst) != started_at
+}
+
+/// Discover Cast receivers. Returns within the timeout (hard cap 10s, always under 15s),
+/// or sooner after [`cancel_discover`].
 /// An empty network is a normal result with [`NO_TV_ERROR`], not an mDNS channel failure.
 pub fn discover_devices(timeout_ms: Option<u64>) -> Result<CastDiscoverResult, String> {
+    let cancel_gen = DISCOVER_CANCEL_GEN.load(Ordering::SeqCst);
     let ms = timeout_ms
         .unwrap_or(DISCOVER_DEFAULT_MS)
         .min(DISCOVER_MAX_MS)
@@ -977,7 +995,12 @@ pub fn discover_devices(timeout_ms: Option<u64>) -> Result<CastDiscoverResult, S
     let mut found: HashMap<String, CastDeviceInfo> = HashMap::new();
     let mut real_error: Option<String> = None;
 
+    let mut cancelled = false;
     while Instant::now() < deadline {
+        if discover_cancelled(cancel_gen) {
+            cancelled = true;
+            break;
+        }
         let remain = deadline.saturating_duration_since(Instant::now());
         if remain.is_zero() {
             break;
@@ -1027,6 +1050,17 @@ pub fn discover_devices(timeout_ms: Option<u64>) -> Result<CastDiscoverResult, S
 
     if let Ok(done) = daemon.shutdown() {
         let _ = done.recv_timeout(Duration::from_millis(400));
+    }
+
+    if cancelled || discover_cancelled(cancel_gen) {
+        eprintln!("[cast] discover stopped: the Cast panel was closed");
+        return Ok(CastDiscoverResult {
+            devices: vec![],
+            timeout_ms: ms,
+            interfaces,
+            error: Some(DISCOVER_STOPPED.into()),
+            diagnostic: DISCOVER_STOPPED.into(),
+        });
     }
 
     let mut list: Vec<_> = found.into_values().collect();
@@ -9343,6 +9377,40 @@ mod tests {
                 "{name} must be #[tauri::command(async)]"
             );
         }
+    }
+
+    #[test]
+    fn cancel_discover_stops_only_scans_that_started_before_it() {
+        let before = DISCOVER_CANCEL_GEN.load(Ordering::SeqCst);
+        assert!(!discover_cancelled(before));
+        cancel_discover();
+        assert!(discover_cancelled(before), "a running scan must stop");
+        let after = DISCOVER_CANCEL_GEN.load(Ordering::SeqCst);
+        assert!(
+            !discover_cancelled(after),
+            "a scan that starts after the cancel must run"
+        );
+        cancel_discover();
+        cancel_discover();
+        assert!(discover_cancelled(after));
+        assert_eq!(DISCOVER_STOPPED, "Scan stopped.");
+    }
+
+    #[test]
+    fn cast_discover_cancel_is_a_sync_command_with_a_permission() {
+        // Sync on purpose: it must run before a later cast_discover starts (see lib.rs).
+        let lib = include_str!("lib.rs").replace("\r\n", "\n");
+        let at = lib
+            .find("\nfn cast_discover_cancel(")
+            .expect("cast_discover_cancel in lib.rs");
+        let attr = lib[..at].rfind("#[tauri::command").expect("command attribute");
+        assert_eq!(lib[attr..at].trim(), "#[tauri::command]");
+        assert!(lib.contains("            cast_discover_cancel,\n"));
+        let perms = include_str!("../permissions/launch.toml");
+        assert!(perms.contains("identifier = \"allow-cast-discover-cancel\""));
+        assert!(perms.contains("commands.allow = [\"cast_discover_cancel\"]"));
+        let caps = include_str!("../capabilities/default.json");
+        assert!(caps.contains("\"allow-cast-discover-cancel\""));
     }
 
     #[test]

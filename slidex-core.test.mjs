@@ -5844,6 +5844,34 @@ test('0.1.24 rv1: a cast_discover result that lands after Close is dropped, and 
   assert.match(select.children[0].textContent, /Test TV/);
 });
 
+test('0.1.24 N6: Close stops the Rust scan, and only when a scan is running', async () => {
+  const rt = castPanelRuntime();
+  const opener = rt.getEl('bcast');
+  const cancels = () => rt.calls.filter((c) => c === 'cast_discover_cancel').length;
+
+  opener.handlers.click({ currentTarget: opener });
+  assert.equal(cancels(), 0, 'opening does not cancel');
+  rt.getEl('castClose').handlers.click();
+  assert.equal(cancels(), 1, 'Close while scanning cancels the backend scan');
+  rt.getEl('castClose').handlers.click();
+  assert.equal(cancels(), 1, 'a second Close on a closed panel does nothing');
+
+  // The scan finishes first, then Close: nothing left to cancel.
+  opener.handlers.click({ currentTarget: opener });
+  rt.pendingFor('cast_discover')[1].resolve({ devices: [], error: 'No TV found', diagnostic: 'No TV found' });
+  await rt.tick();
+  rt.getEl('castClose').handlers.click();
+  assert.equal(cancels(), 1, 'Close after the scan ended does not cancel');
+
+  // A failing cancel call never breaks Close.
+  opener.handlers.click({ currentTarget: opener });
+  rt.getEl('castClose').handlers.click();
+  assert.equal(cancels(), 2);
+  rt.pendingFor('cast_discover_cancel')[1].reject(new Error('no such command'));
+  await rt.tick();
+  assert.ok(!rt.getEl('castPanel').classList.contains('open'));
+});
+
 test('0.1.24 rv2: late firewall and encoder results after Close change nothing', async () => {
   const rt = castPanelRuntime();
   const panel = rt.getEl('castPanel');
