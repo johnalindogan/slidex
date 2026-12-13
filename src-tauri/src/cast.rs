@@ -5154,6 +5154,34 @@ impl CastState {
         }
     }
 
+    /// Where to connect and which local address to serve media on. Test builds with
+    /// `loopback_for_tests()` only accept 127.0.0.1. Everything else takes the real LAN path.
+    fn resolve_connect_target(
+        &self,
+        host: &str,
+        port: Option<u16>,
+    ) -> Result<(Ipv4Addr, u16, Ipv4Addr), String> {
+        #[cfg(test)]
+        {
+            if self.loopback {
+                let ip = Ipv4Addr::LOCALHOST;
+                if host.trim().parse::<Ipv4Addr>() != Ok(ip) {
+                    return Err("Test Cast sessions require 127.0.0.1.".into());
+                }
+                let port = port.unwrap_or(CAST_APP_ID_PORT);
+                if port == 0 {
+                    return Err("Cast port must be between 1 and 65535.".into());
+                }
+                return Ok((ip, port, ip));
+            }
+        }
+        let (ip, port) = parse_cast_host(host, port)?;
+        let snap = snapshot_ifaces();
+        let bind = choose_bind_for_device(&snap.preferred, ip)
+            .ok_or_else(|| NO_HOME_LAN_MESSAGE.to_string())?;
+        Ok((ip, port, bind.ip))
+    }
+
     fn connect_wait_inner(
         &self,
         host: &str,
@@ -5166,27 +5194,7 @@ impl CastState {
         let _ = lan_category_now();
         #[cfg(test)]
         let loopback = self.loopback;
-        let (ip, port, bind_ip) = match host {
-            #[cfg(test)]
-            host if loopback => {
-                let ip = Ipv4Addr::LOCALHOST;
-                if host.trim().parse::<Ipv4Addr>() != Ok(ip) {
-                    return Err("Test Cast sessions require 127.0.0.1.".into());
-                }
-                let port = port.unwrap_or(CAST_APP_ID_PORT);
-                if port == 0 {
-                    return Err("Cast port must be between 1 and 65535.".into());
-                }
-                (ip, port, ip)
-            }
-            host => {
-                let (ip, port) = parse_cast_host(host, port)?;
-                let snap = snapshot_ifaces();
-                let bind = choose_bind_for_device(&snap.preferred, ip)
-                    .ok_or_else(|| NO_HOME_LAN_MESSAGE.to_string())?;
-                (ip, port, bind.ip)
-            }
-        };
+        let (ip, port, bind_ip) = self.resolve_connect_target(host, port)?;
         // Replacing a session that was never opened is not a user Disconnect.
         self.disconnect_session()?;
 
@@ -5586,11 +5594,14 @@ fn run_session(
 ) {
     // Start the profile query without waiting. A later load timeout only reads the cache.
     let _ = lan_category_now();
-    let http = match bind_ip {
-        #[cfg(test)]
-        Ipv4Addr::LOCALHOST if loopback => MediaHttp::start_ranged(Ipv4Addr::LOCALHOST),
-        ip => MediaHttp::start_lan(ip),
+    #[cfg(test)]
+    let http = if loopback && bind_ip == Ipv4Addr::LOCALHOST {
+        MediaHttp::start_ranged(Ipv4Addr::LOCALHOST)
+    } else {
+        MediaHttp::start_lan(bind_ip)
     };
+    #[cfg(not(test))]
+    let http = MediaHttp::start_lan(bind_ip);
     let mut http = match http {
         Ok(h) => h,
         Err(e) => {
@@ -8608,6 +8619,15 @@ mod tests {
         );
     }
 
+    /// Every test that starts a loopback media server (loopback sessions and the busy-range test)
+    /// takes this first. Without it, a session test can hold a Cast port while the busy-range test
+    /// is trying to hold all 16, and that test would print SKIP and pass.
+    static LOOPBACK_RANGE_LOCK: Mutex<()> = Mutex::new(());
+
+    fn hold_loopback_range() -> std::sync::MutexGuard<'static, ()> {
+        LOOPBACK_RANGE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn url_path(url: &str) -> String {
         let rest = url.split("://").nth(1).unwrap();
         let path = rest.split_once('/').map(|(_, p)| p).unwrap_or("");
@@ -8789,8 +8809,7 @@ mod tests {
     }
 
     impl StallPeer {
-        fn bind(ip: Ipv4Addr) -> Self {
-            assert_eq!(ip, Ipv4Addr::LOCALHOST);
+        fn bind() -> Self {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind stalling peer");
             listener.set_nonblocking(true).expect("non-blocking stall listener");
             let port = listener.local_addr().unwrap().port();
@@ -10581,6 +10600,7 @@ mod tests {
 
     #[test]
     fn starting_a_cast_with_no_prior_session_writes_no_disconnect_line() {
+        let _range = hold_loopback_range();
         let log = LogDir::new();
         let state = CastState::loopback_for_tests();
         let err = state
@@ -10603,7 +10623,8 @@ mod tests {
     }
 
     #[test]
-    fn start_lan_uses_an_ephemeral_port_when_the_cast_range_is_busy() {
+    fn start_ranged_falls_back_off_range_in_tests_when_the_cast_range_is_busy() {
+        let _range = hold_loopback_range();
         assert!(MediaHttp::start_lan(Ipv4Addr::LOCALHOST).is_err());
         let mut missing: Vec<_> = (CAST_PORT_LO..=CAST_PORT_HI).collect();
         let port_count = missing.len();
@@ -10624,6 +10645,12 @@ mod tests {
         }
 
         if !missing.is_empty() {
+            // Another process holds a Cast port. CI sets this so a SKIP cannot pass silently.
+            assert!(
+                std::env::var_os("SLIDEX_REQUIRE_BUSY_RANGE").is_none(),
+                "held only {} of {port_count} Cast ports and SLIDEX_REQUIRE_BUSY_RANGE is set",
+                listeners.len()
+            );
             eprintln!(
                 "SKIP off-range assert: held {} of {port_count} Cast ports",
                 listeners.len()
@@ -10632,6 +10659,10 @@ mod tests {
         let server = MediaHttp::start_ranged(Ipv4Addr::LOCALHOST).expect("bind on loopback");
         assert_eq!(server.bind_ip, Ipv4Addr::LOCALHOST);
         if missing.is_empty() {
+            // The release path: the whole range busy is an error, with no ephemeral fallback.
+            let release = MediaHttp::bind_on(Ipv4Addr::LOCALHOST, CAST_PORT_LO..=CAST_PORT_HI);
+            let message = release.err().expect("a busy range must not bind in release");
+            assert!(message.starts_with("Could not bind the Cast media server"), "{message}");
             assert!(!(CAST_PORT_LO..=CAST_PORT_HI).contains(&server.port));
             eprintln!(
                 "PASS off-range assert: held {port_count} of {port_count} Cast ports, bound 127.0.0.1:{}",
@@ -10675,8 +10706,8 @@ mod tests {
         assert!(!tests.contains(&format!("{}(", "snapshot_ifaces")));
         for args in tests.split(&format!("{}(", "StallPeer::bind")).skip(1) {
             assert!(
-                args.starts_with("Ipv4Addr::LOCALHOST)"),
-                "non-loopback StallPeer bind"
+                args.starts_with(")"),
+                "StallPeer::bind takes no address: it always binds 127.0.0.1"
             );
         }
         for bind in ["TcpListener::bind", "UdpSocket::bind"] {
@@ -10695,10 +10726,11 @@ mod tests {
 
     #[test]
     fn session_ready_timeout_logs_source_timeout_and_sets_status_error() {
+        let _range = hold_loopback_range();
         assert!(CastOrigin::parse("timeout").is_err());
         assert_eq!(CastOrigin::Timeout.as_str(), "timeout");
         let log = LogDir::new();
-        let peer = StallPeer::bind(Ipv4Addr::LOCALHOST);
+        let peer = StallPeer::bind();
         let port = peer.port;
         let state = CastState::loopback_for_tests();
         let started = Instant::now();
@@ -10843,8 +10875,9 @@ mod tests {
 
     #[test]
     fn cancel_during_connect_resets_so_cast_can_be_retried() {
+        let _range = hold_loopback_range();
         let _log = LogDir::new();
-        let peer = StallPeer::bind(Ipv4Addr::LOCALHOST);
+        let peer = StallPeer::bind();
         let port = peer.port;
         let state = Arc::new(CastState::loopback_for_tests());
         let state_t = Arc::clone(&state);
