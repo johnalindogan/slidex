@@ -1,7 +1,14 @@
 # Unelevated Cast firewall check. Prints status=match, status=partial, or status=nomatch.
-# When the named rules do not match, a second line app_rule=allow says another
-# enabled rule (for example the one the Windows prompt creates) already lets
-# slideshowpro.exe in on Private networks. The installer only reads status=.
+# A rule counts by what it does, not by its name: enabled, inbound, Allow, this exe (path compared
+# case-insensitively and normalised), Private profile, LocalSubnet, and the exact protocol and
+# port (TCP 30200-30215, UDP 5353). The installer's names are tried first because that lookup is
+# fast. If they do not give a full match, every rule for this exe is checked, so rules added by
+# hand under other names (for example 'SlideX TCP 30200-30215 (Private)') match too. A Private
+# Block rule for this exe turns the by-name fallback off: Windows lets Block win, so only the
+# installer-named rules can still report a match.
+# When the rules do not match, a second line app_rule=allow says another enabled rule (for example
+# the one the Windows prompt creates) already lets slideshowpro.exe in on Private networks.
+# The installer only reads status=.
 # The exe path is a parameter so names like O'Brien are not quoted into the script text.
 param(
   [Parameter(Mandatory = $true)][string]$ExePath,
@@ -43,15 +50,15 @@ function Test-LocalSubnet([string]$Remote) {
   return $false
 }
 
-function Test-CastRecord($Rec, [string]$Name, [string]$Protocol, [string]$Ports, [string]$Exe) {
+function Test-CastRecord($Rec, [string]$Name, [string]$Protocol, [string]$Ports, [string]$Exe, [bool]$AnyName = $false) {
   if ($null -eq $Rec) { return $false }
-  if ([string]$Rec.name -ne $Name) { return $false }
+  if (-not $AnyName -and [string]$Rec.name -ne $Name) { return $false }
   $enabled = ($Rec.enabled -eq $true) -or ("$($Rec.enabled)" -eq 'True')
   if (-not $enabled) { return $false }
   $direction = [string]$Rec.direction
   if ($direction -ne 'Inbound' -and $direction -ne 'In') { return $false }
   if ([string]$Rec.action -ne 'Allow') { return $false }
-  $prog = (ConvertTo-ProbePath ([string]$Rec.program)).ToLower()
+  $prog = (ConvertTo-ProbePath ([Environment]::ExpandEnvironmentVariables([string]$Rec.program))).ToLower()
   $want = (ConvertTo-ProbePath $Exe).ToLower()
   if ($prog -ne $want) { return $false }
   if (-not (Test-PrivateProfile ([string]$Rec.profile))) { return $false }
@@ -142,6 +149,23 @@ function Get-AppRuleState($Records, [string]$Ports, [string]$Udp, [string]$Exe) 
   return ''
 }
 
+# True when an enabled inbound Block rule for this exe covers Private. Windows lets Block win.
+function Test-AppBlocked($Records, [string]$Exe) {
+  $want = (ConvertTo-ProbePath $Exe).ToLower()
+  foreach ($rec in $Records) {
+    if ($null -eq $rec) { continue }
+    $enabled = ($rec.enabled -eq $true) -or ("$($rec.enabled)" -eq 'True')
+    if (-not $enabled) { continue }
+    $direction = [string]$rec.direction
+    if ($direction -ne 'Inbound' -and $direction -ne 'In') { continue }
+    $raw = [Environment]::ExpandEnvironmentVariables([string]$rec.program)
+    if ((ConvertTo-ProbePath $raw).ToLower() -ne $want) { continue }
+    if (-not (Test-PrivateProfile ([string]$rec.profile))) { continue }
+    if ([string]$rec.action -eq 'Block') { return $true }
+  }
+  return $false
+}
+
 function Get-AppRecords([string]$Exe, [string]$Fixture) {
   if (-not [string]::IsNullOrWhiteSpace($Fixture)) {
     return @((Get-Content -Raw -LiteralPath $Fixture | ConvertFrom-Json))
@@ -159,22 +183,38 @@ function Get-AppRecords([string]$Exe, [string]$Fixture) {
 }
 
 try {
-  $records = @(Get-CastRecords $MediaName $MdnsName $Fixture)
   $mediaOk = $false
   $mdnsOk = $false
-  foreach ($rec in $records) {
+  foreach ($rec in @(Get-CastRecords $MediaName $MdnsName $Fixture)) {
     if (Test-CastRecord $rec $MediaName 'TCP' $TcpPorts $ExePath) { $mediaOk = $true }
     if (Test-CastRecord $rec $MdnsName 'UDP' $UdpPort $ExePath) { $mdnsOk = $true }
+  }
+  $appRecords = $null
+  if (-not ($mediaOk -and $mdnsOk)) {
+    # Not a full match by the installer's names: look at every rule for this exe.
+    try {
+      $appRecords = @(Get-AppRecords $ExePath $Fixture)
+      if (-not (Test-AppBlocked $appRecords $ExePath)) {
+        foreach ($rec in $appRecords) {
+          if (Test-CastRecord $rec $MediaName 'TCP' $TcpPorts $ExePath $true) { $mediaOk = $true }
+          if (Test-CastRecord $rec $MdnsName 'UDP' $UdpPort $ExePath $true) { $mdnsOk = $true }
+        }
+      }
+    } catch {
+      $appRecords = $null
+    }
   }
   if ($mediaOk -and $mdnsOk) { Write-Output 'status=match' }
   else {
     if ($mediaOk -or $mdnsOk) { Write-Output 'status=partial' }
     else { Write-Output 'status=nomatch' }
     try {
-      $app = Get-AppRuleState @(Get-AppRecords $ExePath $Fixture) $TcpPorts $UdpPort $ExePath
-      if ($app -eq 'allow') { Write-Output 'app_rule=allow' }
+      if ($null -ne $appRecords) {
+        $app = Get-AppRuleState $appRecords $TcpPorts $UdpPort $ExePath
+        if ($app -eq 'allow') { Write-Output 'app_rule=allow' }
+      }
     } catch {
-      # The named-rule status above stands on its own.
+      # The status above stands on its own.
     }
   }
 } catch {

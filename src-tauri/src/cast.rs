@@ -6136,7 +6136,7 @@ fn cast_fw_check_script() -> Option<PathBuf> {
 pub fn firewall_status() -> CastFirewallStatus {
     #[cfg(windows)]
     {
-        return parse_firewall_script_output(&query_firewall_text());
+        return firewall_status_from_output(&query_firewall_text());
     }
     #[cfg(not(windows))]
     {
@@ -6187,6 +6187,48 @@ fn query_firewall_text() -> String {
 pub const FW_APP_RULE_DETAIL: &str =
     "Windows already allows slideshowpro.exe on private networks, so Cast can reach this PC.";
 
+/// Shown when the check printed something this version does not know. The rules may be fine,
+/// so this is "unknown", never "missing".
+pub const FW_UNRECOGNISED_DETAIL: &str =
+    "SlideX could not read the firewall check result. Cast may still work. Try it, or re-run the SlideX installer.";
+
+/// Parse the check output and write the raw output and the result to cast.log.
+pub fn firewall_status_from_output(text: &str) -> CastFirewallStatus {
+    let status = parse_firewall_script_output(text);
+    cast_log(
+        "firewall",
+        &format!("state={} raw=\"{}\"", status.state, firewall_log_text(text)),
+    );
+    status
+}
+
+/// The raw check output for cast.log: lines joined with " | ", any path-like word replaced
+/// by `<path>`, cut at 240 characters. The script prints only status tokens or an error text.
+fn firewall_log_text(text: &str) -> String {
+    let lines: Vec<String> = text
+        .lines()
+        .map(|line| {
+            line.split_whitespace()
+                .map(|word| {
+                    if word.contains('\\') || word.contains('/') {
+                        "<path>"
+                    } else {
+                        word
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .filter(|line| !line.is_empty())
+        .collect();
+    let joined = if lines.is_empty() {
+        "(empty)".to_string()
+    } else {
+        lines.join(" | ")
+    };
+    joined.replace('"', "'").chars().take(240).collect()
+}
+
 pub fn parse_firewall_script_output(text: &str) -> CastFirewallStatus {
     let lower = text.to_ascii_lowercase();
     let app_allowed = lower.lines().any(|l| l.trim() == "app_rule=allow");
@@ -6212,34 +6254,58 @@ pub fn parse_firewall_script_output(text: &str) -> CastFirewallStatus {
             state: "unknown".into(),
             detail: firewall_query_failure_detail(text).into(),
         }
+    } else if lower.contains("status=nomatch") || lower.contains("status=skipped_silent") {
+        firewall_missing_status()
     } else {
+        // Empty or unrecognised output is not proof that the rules are missing.
         CastFirewallStatus {
-            state: "missing".into(),
-            detail: format!(
-                "No Private inbound rule for slideshowpro.exe. Cast needs TCP {CAST_PORT_LO}-{CAST_PORT_HI} and UDP 5353 on private networks. Re-run the installer and accept the Windows prompt."
-            ),
+            state: "unknown".into(),
+            detail: FW_UNRECOGNISED_DETAIL.into(),
         }
     }
 }
 
+fn firewall_missing_status() -> CastFirewallStatus {
+    CastFirewallStatus {
+        state: "missing".into(),
+        detail: format!(
+            "No Private inbound rule for slideshowpro.exe. Cast needs TCP {CAST_PORT_LO}-{CAST_PORT_HI} and UDP 5353 on private networks. Re-run the installer and accept the Windows prompt."
+        ),
+    }
+}
+
+/// Judge a report of firewall rules, one JSON object per line (the shape cast-fw-check.ps1
+/// reads). A rule counts by what it does: enabled, inbound, Allow, this program (case-insensitive,
+/// normalised path), Private, LocalSubnet, and the exact protocol and port. Its name does not
+/// matter, so the installer's rules and rules added by hand both count. A Private Block rule for
+/// this program turns that off: Windows lets Block win, so only the installer's own names count.
 pub fn parse_firewall_report(text: &str, exe: &str) -> CastFirewallStatus {
     let ports = format!("{CAST_PORT_LO}-{CAST_PORT_HI}");
-    let mut media_ok = false;
-    let mut mdns_ok = false;
-    let mut saw_json = false;
+    let mut records = Vec::new();
     for line in text.lines() {
         let line = line.trim();
         if !line.starts_with('{') {
             continue;
         }
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
-        };
-        saw_json = true;
-        if firewall_json_matches(&value, exe, FW_MEDIA_RULE, "TCP", &ports) {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(line) {
+            records.push(value);
+        }
+    }
+    let saw_json = !records.is_empty();
+    let blocked = records.iter().any(|value| firewall_json_blocks(value, exe));
+    let mut media_ok = false;
+    let mut mdns_ok = false;
+    for value in &records {
+        let media_name = Some(FW_MEDIA_RULE);
+        let mdns_name = Some(FW_MDNS_RULE);
+        if firewall_json_matches(value, exe, media_name, "TCP", &ports)
+            || (!blocked && firewall_json_matches(value, exe, None, "TCP", &ports))
+        {
             media_ok = true;
         }
-        if firewall_json_matches(&value, exe, FW_MDNS_RULE, "UDP", "5353") {
+        if firewall_json_matches(value, exe, mdns_name, "UDP", "5353")
+            || (!blocked && firewall_json_matches(value, exe, None, "UDP", "5353"))
+        {
             mdns_ok = true;
         }
     }
@@ -6260,13 +6326,14 @@ pub fn parse_firewall_report(text: &str, exe: &str) -> CastFirewallStatus {
             state: "unknown".into(),
             detail: firewall_query_failure_detail(text).into(),
         }
-    } else {
+    } else if !saw_json {
+        // No rule lines and no error: this is not a report this version understands.
         CastFirewallStatus {
-            state: "missing".into(),
-            detail: format!(
-                "No Private inbound rule for slideshowpro.exe. Cast needs TCP {CAST_PORT_LO}-{CAST_PORT_HI} and UDP 5353 on private networks. Re-run the installer and accept the Windows prompt."
-            ),
+            state: "unknown".into(),
+            detail: FW_UNRECOGNISED_DETAIL.into(),
         }
+    } else {
+        firewall_missing_status()
     }
 }
 
@@ -6345,15 +6412,28 @@ fn ports_match(got: &str, expect: &str) -> bool {
     compact(got).eq_ignore_ascii_case(&compact(expect))
 }
 
+/// An enabled inbound Block rule for this program that covers the Private profile.
+fn firewall_json_blocks(value: &serde_json::Value, exe: &str) -> bool {
+    let direction = json_field(value, "direction");
+    field_enabled(value)
+        && (direction.eq_ignore_ascii_case("Inbound") || direction.eq_ignore_ascii_case("In"))
+        && json_field(value, "action").eq_ignore_ascii_case("Block")
+        && normalize_program_path(&json_field(value, "program")) == normalize_program_path(exe)
+        && profile_includes_private(&json_field(value, "profile"))
+}
+
+/// `name` is Some(rule name) to require that name, or None to match on what the rule does.
 fn firewall_json_matches(
     value: &serde_json::Value,
     exe: &str,
-    name: &str,
+    name: Option<&str>,
     protocol: &str,
     ports: &str,
 ) -> bool {
-    if !json_field(value, "name").eq_ignore_ascii_case(name) {
-        return false;
+    if let Some(name) = name {
+        if !json_field(value, "name").eq_ignore_ascii_case(name) {
+            return false;
+        }
     }
     if !field_enabled(value) {
         return false;
@@ -8612,11 +8692,192 @@ mod tests {
             parse_firewall_report(&format!("{no_subnet}\n{mdns}"), exe).state,
             "added"
         );
-        assert_eq!(parse_firewall_report("", exe).state, "missing");
+        // No rule lines and no error is not a report we understand: unknown, not missing.
+        assert_eq!(parse_firewall_report("", exe).state, "unknown");
         assert_eq!(
             parse_firewall_report("query failed: powershell", exe).state,
             "unknown"
         );
+        // Rule lines that match nothing are a real "missing".
+        assert_eq!(
+            parse_firewall_report(&format!("{wrong}\n{public_only}"), exe).state,
+            "missing"
+        );
+    }
+
+    const HAND_TCP: &str = "SlideX TCP 30200-30215 (Private)";
+    const HAND_UDP: &str = "SlideX mDNS UDP 5353 (Private)";
+    const FW_TEST_EXE: &str = r"C:\Users\qa\AppData\Local\SlideshowX\slideshowpro.exe";
+
+    fn fw_rule(name: &str, protocol: &str, ports: &str) -> serde_json::Value {
+        serde_json::json!({
+            "name": name,
+            "enabled": true,
+            "direction": "Inbound",
+            "action": "Allow",
+            "profile": "Private",
+            "program": FW_TEST_EXE,
+            "remote": "LocalSubnet",
+            "protocol": protocol,
+            "localport": ports
+        })
+    }
+
+    fn fw_report(rules: &[serde_json::Value]) -> String {
+        rules
+            .iter()
+            .map(|r| r.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn firewall_report_accepts_the_hand_added_rule_names() {
+        // ZB20, 3 Dec: both rules exist and are enabled, under names the installer does not use.
+        let report = fw_report(&[
+            fw_rule(HAND_TCP, "TCP", "30200-30215"),
+            fw_rule(HAND_UDP, "UDP", "5353"),
+        ]);
+        let status = parse_firewall_report(&report, FW_TEST_EXE);
+        assert_eq!(status.state, "added", "{}", status.detail);
+        assert!(!status.detail.contains("No Private inbound rule"));
+    }
+
+    #[test]
+    fn firewall_report_matches_by_program_protocol_port_and_profile_not_by_name() {
+        let exe = FW_TEST_EXE;
+        // The installer's names, the hand-added names, and a mix all work.
+        for (tcp, udp) in [
+            (FW_MEDIA_RULE, FW_MDNS_RULE),
+            (HAND_TCP, HAND_UDP),
+            (FW_MEDIA_RULE, HAND_UDP),
+            (HAND_TCP, FW_MDNS_RULE),
+            ("anything", "else at all"),
+        ] {
+            let report = fw_report(&[fw_rule(tcp, "TCP", "30200-30215"), fw_rule(udp, "UDP", "5353")]);
+            assert_eq!(parse_firewall_report(&report, exe).state, "added", "{tcp} / {udp}");
+        }
+        // The program path is compared case-insensitively and normalised.
+        let mut shouted = fw_rule(HAND_TCP, "TCP", "30200-30215");
+        shouted["program"] = r"c:/USERS/qa/appdata/local/slideshowx/SLIDESHOWPRO.EXE".into();
+        let mut prefixed = fw_rule(HAND_UDP, "UDP", "5353");
+        prefixed["program"] = format!(r"\\?\{FW_TEST_EXE}").into();
+        assert_eq!(
+            parse_firewall_report(&fw_report(&[shouted, prefixed]), exe).state,
+            "added"
+        );
+        // Protocol numbers from Get-NetFirewallPortFilter also work.
+        let numeric = fw_report(&[fw_rule(HAND_TCP, "6", "30200-30215"), fw_rule(HAND_UDP, "17", "5353")]);
+        assert_eq!(parse_firewall_report(&numeric, exe).state, "added");
+
+        // Each of these breaks one half, so the result is partial.
+        let udp_ok = fw_rule(HAND_UDP, "UDP", "5353");
+        let tcp_ok = fw_rule(HAND_TCP, "TCP", "30200-30215");
+        let cases: Vec<(&str, serde_json::Value, &serde_json::Value)> = vec![
+            ("old port range", fw_rule(HAND_TCP, "TCP", "47200-47215"), &udp_ok),
+            ("one port only", fw_rule(HAND_TCP, "TCP", "30200"), &udp_ok),
+            ("wrong protocol", fw_rule(HAND_TCP, "UDP", "30200-30215"), &udp_ok),
+            ("udp wrong port", fw_rule(HAND_UDP, "UDP", "5354"), &tcp_ok),
+            ("udp as tcp", fw_rule(HAND_UDP, "TCP", "5353"), &tcp_ok),
+        ];
+        for (label, broken, good) in cases {
+            let status = parse_firewall_report(&fw_report(&[broken, good.clone()]), exe);
+            assert_eq!(status.state, "partial", "{label}");
+        }
+        // A rule for another program, a Public-only rule, and a rule open to any remote do not count.
+        for (label, field, value) in [
+            ("other program", "program", r"C:\Other\slideshowpro.exe"),
+            ("public only", "profile", "Public"),
+            ("any remote", "remote", "Any"),
+            ("outbound", "direction", "Outbound"),
+            ("block rule as the tcp rule", "action", "Block"),
+        ] {
+            let mut tcp = fw_rule(HAND_TCP, "TCP", "30200-30215");
+            tcp[field] = value.into();
+            let status = parse_firewall_report(&fw_report(&[tcp, udp_ok.clone()]), exe);
+            assert_ne!(status.state, "added", "{label}");
+        }
+        // Disabled rules do not count.
+        let mut off = fw_rule(HAND_TCP, "TCP", "30200-30215");
+        off["enabled"] = false.into();
+        assert_ne!(
+            parse_firewall_report(&fw_report(&[off, udp_ok.clone()]), exe).state,
+            "added"
+        );
+    }
+
+    #[test]
+    fn firewall_report_a_private_block_rule_turns_the_name_free_match_off() {
+        let exe = FW_TEST_EXE;
+        let mut block = fw_rule("slideshowpro.exe", "TCP", "Any");
+        block["action"] = "Block".into();
+        let hand = [
+            fw_rule(HAND_TCP, "TCP", "30200-30215"),
+            fw_rule(HAND_UDP, "UDP", "5353"),
+        ];
+        let with_block = fw_report(&[hand[0].clone(), hand[1].clone(), block.clone()]);
+        assert_eq!(parse_firewall_report(&with_block, exe).state, "missing");
+        // The installer's own rules keep matching, as before.
+        let own = fw_report(&[
+            fw_rule(FW_MEDIA_RULE, "TCP", "30200-30215"),
+            fw_rule(FW_MDNS_RULE, "UDP", "5353"),
+            block.clone(),
+        ]);
+        assert_eq!(parse_firewall_report(&own, exe).state, "added");
+        // A Public-only block does not matter on Private networks.
+        let mut public_block = block;
+        public_block["profile"] = "Public".into();
+        let report = fw_report(&[hand[0].clone(), hand[1].clone(), public_block]);
+        assert_eq!(parse_firewall_report(&report, exe).state, "added");
+    }
+
+    #[test]
+    fn firewall_script_output_it_does_not_recognise_is_unknown_not_missing() {
+        for text in [
+            "",
+            "   \r\n\r\n",
+            "garbage",
+            "status=banana",
+            "status=",
+            "PS C:\\> Get-NetFirewallRule : something",
+            "app_rule=",
+        ] {
+            let status = parse_firewall_script_output(text);
+            assert_eq!(status.state, "unknown", "{text:?}");
+            assert_eq!(status.detail, FW_UNRECOGNISED_DETAIL);
+            assert!(!status.detail.contains("No Private inbound rule"));
+        }
+        // The outputs it does know keep their meaning.
+        assert_eq!(parse_firewall_script_output("status=nomatch").state, "missing");
+        assert_eq!(parse_firewall_script_output("status=skipped_silent").state, "missing");
+        assert_eq!(parse_firewall_script_output("status=match").state, "added");
+        assert_eq!(parse_firewall_script_output("status=partial").state, "partial");
+        assert_eq!(parse_firewall_script_output("query failed: x").state, "unknown");
+    }
+
+    #[test]
+    fn firewall_check_output_is_written_to_cast_log_without_paths() {
+        let log = LogDir::new();
+        let status = firewall_status_from_output("status=nomatch\r\napp_rule=allow\r\n");
+        assert_eq!(status.state, "added");
+        let written = log.text();
+        assert!(written.contains(" firewall "), "{written}");
+        assert!(written.contains(r#"state=added raw="status=nomatch | app_rule=allow""#), "{written}");
+
+        let status = firewall_status_from_output("");
+        assert_eq!(status.state, "unknown");
+        assert!(log.text().contains(r#"state=unknown raw="(empty)""#), "{}", log.text());
+
+        // An error text with a path: the line is kept, the path is not.
+        let status = firewall_status_from_output(
+            "query failed: Access is denied. C:\\Users\\qa\\cast-fw-check.ps1 and /tmp/x\n",
+        );
+        assert_eq!(status.state, "unknown");
+        let written = log.text();
+        assert!(written.contains("query failed: Access is denied. <path> and <path>"), "{written}");
+        assert!(!written.contains("Users"), "{written}");
+        assert!(!written.contains("redacted"), "{written}");
+        assert!(!written.contains('\\'), "{written}");
     }
 
     /// Every test that starts a loopback media server (loopback sessions and the busy-range test)

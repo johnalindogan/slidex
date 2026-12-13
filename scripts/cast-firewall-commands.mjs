@@ -905,6 +905,25 @@ if (process.platform === 'win32') {
     assertFixture(label, text, 'status=nomatch');
     if (text.includes('app_rule=allow')) fail(`${label}: must not report app_rule=allow\n${text}`);
   }
+  // FW1: rules added by hand under other names count when program, protocol, port and Private match.
+  const handRules = (program) => ruleRecord(program, 'Private', 'LocalSubnet').map((rec, i) => ({
+    ...rec,
+    name: i === 0 ? 'SlideX TCP 30200-30215 (Private)' : 'SlideX mDNS UDP 5353 (Private)',
+  }));
+  assertFixture('hand-added rule names', runFixture(sysDir, apostrophe, handRules(apostrophe)), 'status=match');
+  assertFixture(
+    'hand-added rules, path in other case',
+    runFixture(sysDir, apostrophe, handRules(apostrophe.toUpperCase().replace('\\', '/'))),
+    'status=match',
+  );
+  const handOneHalf = handRules(apostrophe).slice(0, 1);
+  assertFixture('hand-added tcp rule only', runFixture(sysDir, apostrophe, handOneHalf), 'status=partial');
+  const handWrongPort = handRules(apostrophe);
+  handWrongPort[0].localport = '47200-47215';
+  assertFixture('hand-added tcp rule on the old range', runFixture(sysDir, apostrophe, handWrongPort), 'status=partial');
+  assertFixture('hand-added rules for another exe', runFixture(sysDir, apostrophe, handRules('C:\\Other\\slideshowpro.exe')), 'status=nomatch');
+  const handBlocked = [...handRules(apostrophe), ...promptRule(apostrophe, 'Block')];
+  assertFixture('hand-added rules plus a Private block rule', runFixture(sysDir, apostrophe, handBlocked), 'status=nomatch');
   console.log('CAST_FIREWALL_PS1_FIXTURES=ok');
 }
 
