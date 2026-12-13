@@ -799,19 +799,19 @@ test('a 20s cast photo uses that duration, and a change waits for the next photo
   assert.equal(timers[0].ms, 6000, 'off cast, the photo timer restarts at the new duration');
 });
 
-test('0.1.22 versions match and the welcome screen reads getVersion()', () => {
+test('0.1.23 versions match and the welcome screen reads getVersion()', () => {
   const pkg = JSON.parse(fs.readFileSync(new URL('./package.json', import.meta.url), 'utf8'));
   const tauri = JSON.parse(fs.readFileSync(new URL('./src-tauri/tauri.conf.json', import.meta.url), 'utf8'));
   const cargo = fs.readFileSync(new URL('./src-tauri/Cargo.toml', import.meta.url), 'utf8');
   const lock = fs.readFileSync(new URL('./package-lock.json', import.meta.url), 'utf8');
   const cargoLock = fs.readFileSync(new URL('./src-tauri/Cargo.lock', import.meta.url), 'utf8');
   const lib = fs.readFileSync(new URL('./src-tauri/src/lib.rs', import.meta.url), 'utf8');
-  assert.equal(pkg.version, '0.1.22');
-  assert.equal(tauri.version, '0.1.22');
+  assert.equal(pkg.version, '0.1.23');
+  assert.equal(tauri.version, '0.1.23');
   assert.equal(tauri.identifier, 'com.johnalindogan.slideshowpro');
-  assert.match(cargo, /^version = "0\.1\.22"/m);
-  assert.match(lock, /"version": "0\.1\.22"/);
-  assert.match(cargoLock, /name = "slideshowpro"\nversion = "0\.1\.22"/);
+  assert.match(cargo, /^version = "0\.1\.23"/m);
+  assert.match(lock, /"version": "0\.1\.23"/);
+  assert.match(cargoLock, /name = "slideshowpro"\nversion = "0\.1\.23"/);
   assert.equal(
     tauri.app.windows[0].additionalBrowserArgs,
     '--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --force_high_performance_gpu'
@@ -1530,7 +1530,7 @@ test('the cast banner follows status immediately and shows Paused', () => {
 
 test('the missing firewall rules message is shown before the panel opens', async () => {
   const html = fs.readFileSync(new URL('./SlideShowPro.html', import.meta.url), 'utf8');
-  const sentence = 'No Private inbound rule for slideshowpro.exe. Cast needs TCP 47200-47215 and UDP 5353 on private networks. Re-run the installer and accept the Windows prompt.';
+  const sentence = 'No Private inbound rule for slideshowpro.exe. Cast needs TCP 30200-30215 and UDP 5353 on private networks. Re-run the installer and accept the Windows prompt.';
   const markup = html.slice(html.indexOf('id="castFirewall"'), html.indexOf('id="castFirewall"') + 400);
   assert.match(markup, new RegExp(sentence.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
   const refresh = html.slice(html.indexOf('function refreshFirewall'), html.indexOf('function watchNetwork'));
@@ -1545,7 +1545,7 @@ test('the missing firewall rules message is shown before the panel opens', async
     call() {
       return Promise.resolve({
         state: 'added',
-        detail: 'Private firewall rules are installed for slideshowpro.exe: TCP 47200-47215 and UDP 5353.'
+        detail: 'Private firewall rules are installed for slideshowpro.exe: TCP 30200-30215 and UDP 5353.'
       });
     }
   };
@@ -1553,7 +1553,7 @@ test('the missing firewall rules message is shown before the panel opens', async
   await Promise.resolve();
   assert.equal(
     sandbox.firewallEl.textContent,
-    'Private firewall rules are installed for slideshowpro.exe: TCP 47200-47215 and UDP 5353.'
+    'Private firewall rules are installed for slideshowpro.exe: TCP 30200-30215 and UDP 5353.'
   );
   sandbox.firewallEl.textContent = sentence;
   sandbox.call = () => Promise.resolve({ state: 'present', detail: '' });
@@ -4004,6 +4004,7 @@ function swStubElement(id, bag, elFactory) {
     insertBefore(c) { return c; },
     replaceChild(c) { return c; },
     remove() {},
+    getClientRects() { return this.hidden ? [] : [{}]; },
     focus() {},
     blur() {},
     click() {
@@ -4125,6 +4126,7 @@ function swRuntimeRun(html, role, opts = {}) {
     readyState: 'complete',
     title: '',
     hidden: false,
+    contains: (node) => elements.get(node?.id) === node,
     getElementById: (id) => el(String(id)),
     querySelector: (_sel) => el('document-qs'),
     querySelectorAll: (_sel) => [el('document-qsa')],
@@ -5677,18 +5679,18 @@ test('0.1.20 c and n1: a docked folder-row remove records a step; removePlaylist
   assert.ok(orc.indexOf('if (SSP_IS_PLAYLIST_WINDOW) return;') !== -1 && orc.indexOf('if (SSP_IS_PLAYLIST_WINDOW) return;') < orc.indexOf('await'), 'Recycle confirm returns first in the second window');
 });
 
-test('0.1.22 version: every version file says 0.1.22, none says 0.1.21, and the installer name follows', () => {
+test('0.1.23 version: every version file says 0.1.23, none says 0.1.22, and the installer name follows', () => {
   const read = (p) => fs.readFileSync(new URL(p, import.meta.url), 'utf8');
   const lock = JSON.parse(read('./package-lock.json'));
-  assert.equal(lock.version, '0.1.22');
-  assert.equal(lock.packages[''].version, '0.1.22');
+  assert.equal(lock.version, '0.1.23');
+  assert.equal(lock.packages[''].version, '0.1.23');
   const tauri = JSON.parse(read('./src-tauri/tauri.conf.json'));
-  assert.equal('SlideX_' + tauri.version + '_x64-setup.exe', 'SlideX_0.1.22_x64-setup.exe', 'CI names the installer from productName and version');
+  assert.equal('SlideX_' + tauri.version + '_x64-setup.exe', 'SlideX_0.1.23_x64-setup.exe', 'CI names the installer from productName and version');
   assert.equal(tauri.productName, 'SlideX');
   for (const p of ['./package.json', './package-lock.json', './src-tauri/tauri.conf.json', './src-tauri/Cargo.toml']) {
-    assert.doesNotMatch(read(p), /0\.1\.21/, p);
+    assert.doesNotMatch(read(p), /0\.1\.22/, p);
   }
-  assert.doesNotMatch(read('./src-tauri/Cargo.lock'), /name = "slideshowpro"\nversion = "0\.1\.21"/);
+  assert.doesNotMatch(read('./src-tauri/Cargo.lock'), /name = "slideshowpro"\nversion = "0\.1\.22"/);
 });
 
 test('0.1.22 music pane: transport row wraps, labels stay on one line, volume slider can shrink', () => {
@@ -5709,9 +5711,43 @@ test('0.1.22 cast panel uses the bundled font', () => {
   assert.doesNotMatch(html, /#castPanel[^{}\n]*\{[^}]*font(?:-family)?:\s*(?:\d+px(?:\/[\d.]+)?\s+)?system-ui,sans-serif/);
 });
 
-test('0.1.22 Esc closes the Cast panel', () => {
+test('0.1.23 Esc closes the Cast panel between Settings and watch mode', () => {
   const html = batchHtml();
-  assert.match(html, /if \(e\.key === 'Escape'\) \{\s*if \(settingsOpen\(\)\) \{ closeSettings\(\); return; \}\s*const castPanel = g\('castPanel'\);\s*if \(castPanel\?\.classList\.contains\('open'\)\) \{\s*castPanel\.classList\.remove\('open'\);[^}]*\breturn;\s*\}\s*if \(watchMode\) \{ toggleWatchMode\(\); return; \}/);
+  assert.match(html, /if \(e\.key === 'Escape'\) \{\s*if \(settingsOpen\(\)\) \{ closeSettings\(\); return; \}\s*const castPanel = g\('castPanel'\);\s*if \(castPanel\?\.classList\.contains\('open'\) && typeof window\.sspCloseCastPanel === 'function'\) \{\s*window\.sspCloseCastPanel\(\);\s*return;\s*\}\s*if \(watchMode\) \{ toggleWatchMode\(\); return; \}/);
+});
+
+test('0.1.23 Cast close stops the scan and Esc uses the same close function', () => {
+  const html = batchHtml();
+  const cast = batchSlice(html, '(function initCast() {', '</script>');
+  const close = batchSlice(cast, 'function closePanel()', 'function bindTvEncoder()');
+  assert.match(close, /if \(!panel\.classList\.contains\("open"\)\) return;\s*panel\.classList\.remove\("open"\);\s*\+\+scanGen;\s*scanning = false;/);
+  assert.match(close, /window\.sspCloseCastPanel = closePanel;/);
+  assert.match(cast, /getElementById\("castClose"\)\.addEventListener\("click", closePanel\);/);
+  const escape = batchSlice(html, "if (e.key === 'Escape') {\n    if (settingsOpen())", "if (g('ctrls-overflow')");
+  assert.match(escape, /window\.sspCloseCastPanel\(\);\s*return;\s*\}\s*if \(watchMode\)/);
+});
+
+test('0.1.23 Cast close returns focus to the opener', () => {
+  const html = batchHtml();
+  const open = batchSlice(html, 'function openPanel(ev)', 'function closePanel()');
+  assert.match(open, /var trigger = ev && ev\.currentTarget;\s*var active = document\.activeElement;/);
+  assert.match(open, /if \(trigger && \(trigger\.id === "bcast" \|\| trigger\.id === "lbcast"\)\) \{\s*panelOpener = trigger;\s*\} else if \(active && !panel\.contains\(active\)\) \{\s*panelOpener = active;/);
+  const close = batchSlice(html, 'function closePanel()', 'function bindTvEncoder()');
+  assert.match(close, /var opener = panelOpener;/);
+  assert.match(close, /var mainButton = document\.getElementById\("bcast"\);\s*var listButton = document\.getElementById\("lbcast"\);/);
+  assert.match(close, /if \(opener && document\.contains\(opener\) && opener\.getClientRects\(\)\.length > 0\) \{\s*opener\.focus\(\);\s*\} else if \(mainButton && mainButton\.getClientRects\(\)\.length > 0\) \{\s*mainButton\.focus\(\);\s*\} else if \(listButton && listButton\.getClientRects\(\)\.length > 0\) \{\s*listButton\.focus\(\);\s*\} else \{\s*document\.body\.focus\(\);/);
+});
+
+test('0.1.23 watchNetwork skips a scan while the Cast panel is closed', () => {
+  const html = batchHtml();
+  const watch = batchSlice(html, 'function watchNetwork()', 'function currentSkipped()');
+  assert.match(watch, /if \(fp !== netFp\) \{\s*netFp = fp;\s*if \(panel\.classList\.contains\("open"\)\) startScan\("network"\);/);
+});
+
+test('0.1.23 music pane background is opaque', () => {
+  const rule = batchSlice(batchHtml(), '#musicPane{', '}');
+  assert.match(rule, /background:#0a0a0a;/);
+  assert.doesNotMatch(rule, /background:\s*rgba\(/);
 });
 
 test('0.1.20 n4 and n6: the Colour tooltip matches its label, and no #kbclose CSS is left', () => {
