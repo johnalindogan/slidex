@@ -1003,13 +1003,18 @@ mod slidex_store_tests {
 
     #[test]
     fn second_launch_forwards_open_with_paths_and_drops_the_exe() {
+        // A file URL needs a drive letter to map to a path on Windows.
+        #[cfg(windows)]
+        let file_url = "file:///C:/tmp/other.png";
+        #[cfg(not(windows))]
+        let file_url = "file:///tmp/other.png";
         let files = parse_launch_arg_list([
             r"C:\Program Files\SlideX\slideshowpro.exe",
             r"C:\Photos\Beach.jpg",
             "--flag",
             r"D:\clip.mp4",
             "notes.txt",
-            "file:///tmp/other.png",
+            file_url,
         ]);
         assert_eq!(files.len(), 3);
         let shown: Vec<String> = files.iter().map(|p| p.to_string_lossy().into_owned()).collect();
@@ -1233,6 +1238,14 @@ fn focus_playlist_window(app: AppHandle, window: tauri::WebviewWindow) -> Result
 #[tauri::command(async)]
 fn cast_discover(timeout_ms: Option<u64>) -> Result<cast::CastDiscoverResult, String> {
     cast::discover_devices(timeout_ms)
+}
+
+/// Sync on purpose: it only bumps a counter. Running on the main thread means it takes effect
+/// before a later `cast_discover` starts, so closing and reopening the panel cannot cancel the
+/// new scan.
+#[tauri::command]
+fn cast_discover_cancel() {
+    cast::cancel_discover();
 }
 
 /// `async`: reads the adapters on a worker thread, never the main thread.
@@ -1467,6 +1480,7 @@ pub fn run() {
             delete_named_playlist,
             paths_exist,
             cast_discover,
+            cast_discover_cancel,
             cast_network_fingerprint,
             cast_connect,
             cast_cancel_connect,

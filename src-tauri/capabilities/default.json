@@ -44,6 +44,7 @@
     "allow-delete-named-playlist",
     "allow-paths-exist",
     "allow-cast-discover",
+    "allow-cast-discover-cancel",
     "allow-cast-network-fingerprint",
     "allow-cast-connect",
     "allow-cast-cancel-connect",

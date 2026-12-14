@@ -11,7 +11,7 @@ use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -38,6 +38,7 @@ mod tv_copy;
 const CAST_SERVICE: &str = "_googlecast._tcp.local.";
 const DISCOVER_DEFAULT_MS: u64 = 8000;
 const DISCOVER_MAX_MS: u64 = 10_000;
+const DISCOVER_STOPPED: &str = "Scan stopped.";
 /// Inbound TCP range the installer opens on Private networks. Keep in sync with
 /// `CAST_FW_TCP` in `src-tauri/windows/installer.nsi`.
 pub const CAST_PORT_LO: u16 = 30200;
@@ -901,9 +902,26 @@ fn empty_discover(
     }
 }
 
-/// Discover Cast receivers. Returns within the timeout (hard cap 10s, always under 15s).
+/// Bumped by [`cancel_discover`]. A running scan remembers the value it started with and
+/// stops early when the value changes. A scan that starts after the bump is not affected.
+static DISCOVER_CANCEL_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Stop every scan that is running now (the Cast panel was closed). Cheap and safe to call
+/// at any time. The scan returns within one poll step (250 ms) with an empty result that
+/// the page ignores.
+pub fn cancel_discover() {
+    DISCOVER_CANCEL_GEN.fetch_add(1, Ordering::SeqCst);
+}
+
+fn discover_cancelled(started_at: u64) -> bool {
+    DISCOVER_CANCEL_GEN.load(Ordering::SeqCst) != started_at
+}
+
+/// Discover Cast receivers. Returns within the timeout (hard cap 10s, always under 15s),
+/// or sooner after [`cancel_discover`].
 /// An empty network is a normal result with [`NO_TV_ERROR`], not an mDNS channel failure.
 pub fn discover_devices(timeout_ms: Option<u64>) -> Result<CastDiscoverResult, String> {
+    let cancel_gen = DISCOVER_CANCEL_GEN.load(Ordering::SeqCst);
     let ms = timeout_ms
         .unwrap_or(DISCOVER_DEFAULT_MS)
         .min(DISCOVER_MAX_MS)
@@ -977,7 +995,12 @@ pub fn discover_devices(timeout_ms: Option<u64>) -> Result<CastDiscoverResult, S
     let mut found: HashMap<String, CastDeviceInfo> = HashMap::new();
     let mut real_error: Option<String> = None;
 
+    let mut cancelled = false;
     while Instant::now() < deadline {
+        if discover_cancelled(cancel_gen) {
+            cancelled = true;
+            break;
+        }
         let remain = deadline.saturating_duration_since(Instant::now());
         if remain.is_zero() {
             break;
@@ -1027,6 +1050,17 @@ pub fn discover_devices(timeout_ms: Option<u64>) -> Result<CastDiscoverResult, S
 
     if let Ok(done) = daemon.shutdown() {
         let _ = done.recv_timeout(Duration::from_millis(400));
+    }
+
+    if cancelled || discover_cancelled(cancel_gen) {
+        eprintln!("[cast] discover stopped: the Cast panel was closed");
+        return Ok(CastDiscoverResult {
+            devices: vec![],
+            timeout_ms: ms,
+            interfaces,
+            error: Some(DISCOVER_STOPPED.into()),
+            diagnostic: DISCOVER_STOPPED.into(),
+        });
     }
 
     let mut list: Vec<_> = found.into_values().collect();
@@ -2282,6 +2316,8 @@ impl MediaHttp {
     }
 
     fn start_ranged(ip: Ipv4Addr) -> Result<Self, String> {
+        // Release builds return the bind result as is. Only test builds add the port-0 fallback below.
+        #![allow(clippy::let_and_return)]
         let server = Self::bind_on(ip, CAST_PORT_LO..=CAST_PORT_HI);
         #[cfg(test)]
         let server = server.or_else(|_| Self::bind_on(ip, [0]));
@@ -5118,6 +5154,34 @@ impl CastState {
         }
     }
 
+    /// Where to connect and which local address to serve media on. Test builds with
+    /// `loopback_for_tests()` only accept 127.0.0.1. Everything else takes the real LAN path.
+    fn resolve_connect_target(
+        &self,
+        host: &str,
+        port: Option<u16>,
+    ) -> Result<(Ipv4Addr, u16, Ipv4Addr), String> {
+        #[cfg(test)]
+        {
+            if self.loopback {
+                let ip = Ipv4Addr::LOCALHOST;
+                if host.trim().parse::<Ipv4Addr>() != Ok(ip) {
+                    return Err("Test Cast sessions require 127.0.0.1.".into());
+                }
+                let port = port.unwrap_or(CAST_APP_ID_PORT);
+                if port == 0 {
+                    return Err("Cast port must be between 1 and 65535.".into());
+                }
+                return Ok((ip, port, ip));
+            }
+        }
+        let (ip, port) = parse_cast_host(host, port)?;
+        let snap = snapshot_ifaces();
+        let bind = choose_bind_for_device(&snap.preferred, ip)
+            .ok_or_else(|| NO_HOME_LAN_MESSAGE.to_string())?;
+        Ok((ip, port, bind.ip))
+    }
+
     fn connect_wait_inner(
         &self,
         host: &str,
@@ -5130,27 +5194,7 @@ impl CastState {
         let _ = lan_category_now();
         #[cfg(test)]
         let loopback = self.loopback;
-        let (ip, port, bind_ip) = match host {
-            #[cfg(test)]
-            host if loopback => {
-                let ip = Ipv4Addr::LOCALHOST;
-                if host.trim().parse::<Ipv4Addr>() != Ok(ip) {
-                    return Err("Test Cast sessions require 127.0.0.1.".into());
-                }
-                let port = port.unwrap_or(CAST_APP_ID_PORT);
-                if port == 0 {
-                    return Err("Cast port must be between 1 and 65535.".into());
-                }
-                (ip, port, ip)
-            }
-            host => {
-                let (ip, port) = parse_cast_host(host, port)?;
-                let snap = snapshot_ifaces();
-                let bind = choose_bind_for_device(&snap.preferred, ip)
-                    .ok_or_else(|| NO_HOME_LAN_MESSAGE.to_string())?;
-                (ip, port, bind.ip)
-            }
-        };
+        let (ip, port, bind_ip) = self.resolve_connect_target(host, port)?;
         // Replacing a session that was never opened is not a user Disconnect.
         self.disconnect_session()?;
 
@@ -5550,11 +5594,14 @@ fn run_session(
 ) {
     // Start the profile query without waiting. A later load timeout only reads the cache.
     let _ = lan_category_now();
-    let http = match bind_ip {
-        #[cfg(test)]
-        Ipv4Addr::LOCALHOST if loopback => MediaHttp::start_ranged(Ipv4Addr::LOCALHOST),
-        ip => MediaHttp::start_lan(ip),
+    #[cfg(test)]
+    let http = if loopback && bind_ip == Ipv4Addr::LOCALHOST {
+        MediaHttp::start_ranged(Ipv4Addr::LOCALHOST)
+    } else {
+        MediaHttp::start_lan(bind_ip)
     };
+    #[cfg(not(test))]
+    let http = MediaHttp::start_lan(bind_ip);
     let mut http = match http {
         Ok(h) => h,
         Err(e) => {
@@ -6089,7 +6136,7 @@ fn cast_fw_check_script() -> Option<PathBuf> {
 pub fn firewall_status() -> CastFirewallStatus {
     #[cfg(windows)]
     {
-        return parse_firewall_script_output(&query_firewall_text());
+        return firewall_status_from_output(&query_firewall_text());
     }
     #[cfg(not(windows))]
     {
@@ -6140,6 +6187,48 @@ fn query_firewall_text() -> String {
 pub const FW_APP_RULE_DETAIL: &str =
     "Windows already allows slideshowpro.exe on private networks, so Cast can reach this PC.";
 
+/// Shown when the check printed something this version does not know. The rules may be fine,
+/// so this is "unknown", never "missing".
+pub const FW_UNRECOGNISED_DETAIL: &str =
+    "SlideX could not read the firewall check result. Cast may still work. Try it, or re-run the SlideX installer.";
+
+/// Parse the check output and write the raw output and the result to cast.log.
+pub fn firewall_status_from_output(text: &str) -> CastFirewallStatus {
+    let status = parse_firewall_script_output(text);
+    cast_log(
+        "firewall",
+        &format!("state={} raw=\"{}\"", status.state, firewall_log_text(text)),
+    );
+    status
+}
+
+/// The raw check output for cast.log: lines joined with " | ", any path-like word replaced
+/// by `<path>`, cut at 240 characters. The script prints only status tokens or an error text.
+fn firewall_log_text(text: &str) -> String {
+    let lines: Vec<String> = text
+        .lines()
+        .map(|line| {
+            line.split_whitespace()
+                .map(|word| {
+                    if word.contains('\\') || word.contains('/') {
+                        "<path>"
+                    } else {
+                        word
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .filter(|line| !line.is_empty())
+        .collect();
+    let joined = if lines.is_empty() {
+        "(empty)".to_string()
+    } else {
+        lines.join(" | ")
+    };
+    joined.replace('"', "'").chars().take(240).collect()
+}
+
 pub fn parse_firewall_script_output(text: &str) -> CastFirewallStatus {
     let lower = text.to_ascii_lowercase();
     let app_allowed = lower.lines().any(|l| l.trim() == "app_rule=allow");
@@ -6165,34 +6254,58 @@ pub fn parse_firewall_script_output(text: &str) -> CastFirewallStatus {
             state: "unknown".into(),
             detail: firewall_query_failure_detail(text).into(),
         }
+    } else if lower.contains("status=nomatch") || lower.contains("status=skipped_silent") {
+        firewall_missing_status()
     } else {
+        // Empty or unrecognised output is not proof that the rules are missing.
         CastFirewallStatus {
-            state: "missing".into(),
-            detail: format!(
-                "No Private inbound rule for slideshowpro.exe. Cast needs TCP {CAST_PORT_LO}-{CAST_PORT_HI} and UDP 5353 on private networks. Re-run the installer and accept the Windows prompt."
-            ),
+            state: "unknown".into(),
+            detail: FW_UNRECOGNISED_DETAIL.into(),
         }
     }
 }
 
+fn firewall_missing_status() -> CastFirewallStatus {
+    CastFirewallStatus {
+        state: "missing".into(),
+        detail: format!(
+            "No Private inbound rule for slideshowpro.exe. Cast needs TCP {CAST_PORT_LO}-{CAST_PORT_HI} and UDP 5353 on private networks. Re-run the installer and accept the Windows prompt."
+        ),
+    }
+}
+
+/// Judge a report of firewall rules, one JSON object per line (the shape cast-fw-check.ps1
+/// reads). A rule counts by what it does: enabled, inbound, Allow, this program (case-insensitive,
+/// normalised path), Private, LocalSubnet, and the exact protocol and port. Its name does not
+/// matter, so the installer's rules and rules added by hand both count. A Private Block rule for
+/// this program turns that off: Windows lets Block win, so only the installer's own names count.
 pub fn parse_firewall_report(text: &str, exe: &str) -> CastFirewallStatus {
     let ports = format!("{CAST_PORT_LO}-{CAST_PORT_HI}");
-    let mut media_ok = false;
-    let mut mdns_ok = false;
-    let mut saw_json = false;
+    let mut records = Vec::new();
     for line in text.lines() {
         let line = line.trim();
         if !line.starts_with('{') {
             continue;
         }
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
-        };
-        saw_json = true;
-        if firewall_json_matches(&value, exe, FW_MEDIA_RULE, "TCP", &ports) {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(line) {
+            records.push(value);
+        }
+    }
+    let saw_json = !records.is_empty();
+    let blocked = records.iter().any(|value| firewall_json_blocks(value, exe));
+    let mut media_ok = false;
+    let mut mdns_ok = false;
+    for value in &records {
+        let media_name = Some(FW_MEDIA_RULE);
+        let mdns_name = Some(FW_MDNS_RULE);
+        if firewall_json_matches(value, exe, media_name, "TCP", &ports)
+            || (!blocked && firewall_json_matches(value, exe, None, "TCP", &ports))
+        {
             media_ok = true;
         }
-        if firewall_json_matches(&value, exe, FW_MDNS_RULE, "UDP", "5353") {
+        if firewall_json_matches(value, exe, mdns_name, "UDP", "5353")
+            || (!blocked && firewall_json_matches(value, exe, None, "UDP", "5353"))
+        {
             mdns_ok = true;
         }
     }
@@ -6213,13 +6326,14 @@ pub fn parse_firewall_report(text: &str, exe: &str) -> CastFirewallStatus {
             state: "unknown".into(),
             detail: firewall_query_failure_detail(text).into(),
         }
-    } else {
+    } else if !saw_json {
+        // No rule lines and no error: this is not a report this version understands.
         CastFirewallStatus {
-            state: "missing".into(),
-            detail: format!(
-                "No Private inbound rule for slideshowpro.exe. Cast needs TCP {CAST_PORT_LO}-{CAST_PORT_HI} and UDP 5353 on private networks. Re-run the installer and accept the Windows prompt."
-            ),
+            state: "unknown".into(),
+            detail: FW_UNRECOGNISED_DETAIL.into(),
         }
+    } else {
+        firewall_missing_status()
     }
 }
 
@@ -6298,15 +6412,28 @@ fn ports_match(got: &str, expect: &str) -> bool {
     compact(got).eq_ignore_ascii_case(&compact(expect))
 }
 
+/// An enabled inbound Block rule for this program that covers the Private profile.
+fn firewall_json_blocks(value: &serde_json::Value, exe: &str) -> bool {
+    let direction = json_field(value, "direction");
+    field_enabled(value)
+        && (direction.eq_ignore_ascii_case("Inbound") || direction.eq_ignore_ascii_case("In"))
+        && json_field(value, "action").eq_ignore_ascii_case("Block")
+        && normalize_program_path(&json_field(value, "program")) == normalize_program_path(exe)
+        && profile_includes_private(&json_field(value, "profile"))
+}
+
+/// `name` is Some(rule name) to require that name, or None to match on what the rule does.
 fn firewall_json_matches(
     value: &serde_json::Value,
     exe: &str,
-    name: &str,
+    name: Option<&str>,
     protocol: &str,
     ports: &str,
 ) -> bool {
-    if !json_field(value, "name").eq_ignore_ascii_case(name) {
-        return false;
+    if let Some(name) = name {
+        if !json_field(value, "name").eq_ignore_ascii_case(name) {
+            return false;
+        }
     }
     if !field_enabled(value) {
         return false;
@@ -8565,11 +8692,201 @@ mod tests {
             parse_firewall_report(&format!("{no_subnet}\n{mdns}"), exe).state,
             "added"
         );
-        assert_eq!(parse_firewall_report("", exe).state, "missing");
+        // No rule lines and no error is not a report we understand: unknown, not missing.
+        assert_eq!(parse_firewall_report("", exe).state, "unknown");
         assert_eq!(
             parse_firewall_report("query failed: powershell", exe).state,
             "unknown"
         );
+        // Rule lines that match nothing are a real "missing".
+        assert_eq!(
+            parse_firewall_report(&format!("{wrong}\n{public_only}"), exe).state,
+            "missing"
+        );
+    }
+
+    const HAND_TCP: &str = "SlideX TCP 30200-30215 (Private)";
+    const HAND_UDP: &str = "SlideX mDNS UDP 5353 (Private)";
+    const FW_TEST_EXE: &str = r"C:\Users\qa\AppData\Local\SlideshowX\slideshowpro.exe";
+
+    fn fw_rule(name: &str, protocol: &str, ports: &str) -> serde_json::Value {
+        serde_json::json!({
+            "name": name,
+            "enabled": true,
+            "direction": "Inbound",
+            "action": "Allow",
+            "profile": "Private",
+            "program": FW_TEST_EXE,
+            "remote": "LocalSubnet",
+            "protocol": protocol,
+            "localport": ports
+        })
+    }
+
+    fn fw_report(rules: &[serde_json::Value]) -> String {
+        rules
+            .iter()
+            .map(|r| r.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn firewall_report_accepts_the_hand_added_rule_names() {
+        // ZB20, 3 Dec: both rules exist and are enabled, under names the installer does not use.
+        let report = fw_report(&[
+            fw_rule(HAND_TCP, "TCP", "30200-30215"),
+            fw_rule(HAND_UDP, "UDP", "5353"),
+        ]);
+        let status = parse_firewall_report(&report, FW_TEST_EXE);
+        assert_eq!(status.state, "added", "{}", status.detail);
+        assert!(!status.detail.contains("No Private inbound rule"));
+    }
+
+    #[test]
+    fn firewall_report_matches_by_program_protocol_port_and_profile_not_by_name() {
+        let exe = FW_TEST_EXE;
+        // The installer's names, the hand-added names, and a mix all work.
+        for (tcp, udp) in [
+            (FW_MEDIA_RULE, FW_MDNS_RULE),
+            (HAND_TCP, HAND_UDP),
+            (FW_MEDIA_RULE, HAND_UDP),
+            (HAND_TCP, FW_MDNS_RULE),
+            ("anything", "else at all"),
+        ] {
+            let report = fw_report(&[fw_rule(tcp, "TCP", "30200-30215"), fw_rule(udp, "UDP", "5353")]);
+            assert_eq!(parse_firewall_report(&report, exe).state, "added", "{tcp} / {udp}");
+        }
+        // The program path is compared case-insensitively and normalised.
+        let mut shouted = fw_rule(HAND_TCP, "TCP", "30200-30215");
+        shouted["program"] = r"c:/USERS/qa/appdata/local/slideshowx/SLIDESHOWPRO.EXE".into();
+        let mut prefixed = fw_rule(HAND_UDP, "UDP", "5353");
+        prefixed["program"] = format!(r"\\?\{FW_TEST_EXE}").into();
+        assert_eq!(
+            parse_firewall_report(&fw_report(&[shouted, prefixed]), exe).state,
+            "added"
+        );
+        // Protocol numbers from Get-NetFirewallPortFilter also work.
+        let numeric = fw_report(&[fw_rule(HAND_TCP, "6", "30200-30215"), fw_rule(HAND_UDP, "17", "5353")]);
+        assert_eq!(parse_firewall_report(&numeric, exe).state, "added");
+
+        // Each of these breaks one half, so the result is partial.
+        let udp_ok = fw_rule(HAND_UDP, "UDP", "5353");
+        let tcp_ok = fw_rule(HAND_TCP, "TCP", "30200-30215");
+        let cases: Vec<(&str, serde_json::Value, &serde_json::Value)> = vec![
+            ("old port range", fw_rule(HAND_TCP, "TCP", "47200-47215"), &udp_ok),
+            ("one port only", fw_rule(HAND_TCP, "TCP", "30200"), &udp_ok),
+            ("wrong protocol", fw_rule(HAND_TCP, "UDP", "30200-30215"), &udp_ok),
+            ("udp wrong port", fw_rule(HAND_UDP, "UDP", "5354"), &tcp_ok),
+            ("udp as tcp", fw_rule(HAND_UDP, "TCP", "5353"), &tcp_ok),
+        ];
+        for (label, broken, good) in cases {
+            let status = parse_firewall_report(&fw_report(&[broken, good.clone()]), exe);
+            assert_eq!(status.state, "partial", "{label}");
+        }
+        // A rule for another program, a Public-only rule, and a rule open to any remote do not count.
+        for (label, field, value) in [
+            ("other program", "program", r"C:\Other\slideshowpro.exe"),
+            ("public only", "profile", "Public"),
+            ("any remote", "remote", "Any"),
+            ("outbound", "direction", "Outbound"),
+            ("block rule as the tcp rule", "action", "Block"),
+        ] {
+            let mut tcp = fw_rule(HAND_TCP, "TCP", "30200-30215");
+            tcp[field] = value.into();
+            let status = parse_firewall_report(&fw_report(&[tcp, udp_ok.clone()]), exe);
+            assert_ne!(status.state, "added", "{label}");
+        }
+        // Disabled rules do not count.
+        let mut off = fw_rule(HAND_TCP, "TCP", "30200-30215");
+        off["enabled"] = false.into();
+        assert_ne!(
+            parse_firewall_report(&fw_report(&[off, udp_ok.clone()]), exe).state,
+            "added"
+        );
+    }
+
+    #[test]
+    fn firewall_report_a_private_block_rule_turns_the_name_free_match_off() {
+        let exe = FW_TEST_EXE;
+        let mut block = fw_rule("slideshowpro.exe", "TCP", "Any");
+        block["action"] = "Block".into();
+        let hand = [
+            fw_rule(HAND_TCP, "TCP", "30200-30215"),
+            fw_rule(HAND_UDP, "UDP", "5353"),
+        ];
+        let with_block = fw_report(&[hand[0].clone(), hand[1].clone(), block.clone()]);
+        assert_eq!(parse_firewall_report(&with_block, exe).state, "missing");
+        // The installer's own rules keep matching, as before.
+        let own = fw_report(&[
+            fw_rule(FW_MEDIA_RULE, "TCP", "30200-30215"),
+            fw_rule(FW_MDNS_RULE, "UDP", "5353"),
+            block.clone(),
+        ]);
+        assert_eq!(parse_firewall_report(&own, exe).state, "added");
+        // A Public-only block does not matter on Private networks.
+        let mut public_block = block;
+        public_block["profile"] = "Public".into();
+        let report = fw_report(&[hand[0].clone(), hand[1].clone(), public_block]);
+        assert_eq!(parse_firewall_report(&report, exe).state, "added");
+    }
+
+    #[test]
+    fn firewall_script_output_it_does_not_recognise_is_unknown_not_missing() {
+        for text in [
+            "",
+            "   \r\n\r\n",
+            "garbage",
+            "status=banana",
+            "status=",
+            "PS C:\\> Get-NetFirewallRule : something",
+            "app_rule=",
+        ] {
+            let status = parse_firewall_script_output(text);
+            assert_eq!(status.state, "unknown", "{text:?}");
+            assert_eq!(status.detail, FW_UNRECOGNISED_DETAIL);
+            assert!(!status.detail.contains("No Private inbound rule"));
+        }
+        // The outputs it does know keep their meaning.
+        assert_eq!(parse_firewall_script_output("status=nomatch").state, "missing");
+        assert_eq!(parse_firewall_script_output("status=skipped_silent").state, "missing");
+        assert_eq!(parse_firewall_script_output("status=match").state, "added");
+        assert_eq!(parse_firewall_script_output("status=partial").state, "partial");
+        assert_eq!(parse_firewall_script_output("query failed: x").state, "unknown");
+    }
+
+    #[test]
+    fn firewall_check_output_is_written_to_cast_log_without_paths() {
+        let log = LogDir::new();
+        let status = firewall_status_from_output("status=nomatch\r\napp_rule=allow\r\n");
+        assert_eq!(status.state, "added");
+        let written = log.text();
+        assert!(written.contains(" firewall "), "{written}");
+        assert!(written.contains(r#"state=added raw="status=nomatch | app_rule=allow""#), "{written}");
+
+        let status = firewall_status_from_output("");
+        assert_eq!(status.state, "unknown");
+        assert!(log.text().contains(r#"state=unknown raw="(empty)""#), "{}", log.text());
+
+        // An error text with a path: the line is kept, the path is not.
+        let status = firewall_status_from_output(
+            "query failed: Access is denied. C:\\Users\\qa\\cast-fw-check.ps1 and /tmp/x\n",
+        );
+        assert_eq!(status.state, "unknown");
+        let written = log.text();
+        assert!(written.contains("query failed: Access is denied. <path> and <path>"), "{written}");
+        assert!(!written.contains("Users"), "{written}");
+        assert!(!written.contains("redacted"), "{written}");
+        assert!(!written.contains('\\'), "{written}");
+    }
+
+    /// Every test that starts a loopback media server (loopback sessions and the busy-range test)
+    /// takes this first. Without it, a session test can hold a Cast port while the busy-range test
+    /// is trying to hold all 16, and that test would print SKIP and pass.
+    static LOOPBACK_RANGE_LOCK: Mutex<()> = Mutex::new(());
+
+    fn hold_loopback_range() -> std::sync::MutexGuard<'static, ()> {
+        LOOPBACK_RANGE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn url_path(url: &str) -> String {
@@ -8753,8 +9070,7 @@ mod tests {
     }
 
     impl StallPeer {
-        fn bind(ip: Ipv4Addr) -> Self {
-            assert_eq!(ip, Ipv4Addr::LOCALHOST);
+        fn bind() -> Self {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind stalling peer");
             listener.set_nonblocking(true).expect("non-blocking stall listener");
             let port = listener.local_addr().unwrap().port();
@@ -9341,6 +9657,40 @@ mod tests {
                 "{name} must be #[tauri::command(async)]"
             );
         }
+    }
+
+    #[test]
+    fn cancel_discover_stops_only_scans_that_started_before_it() {
+        let before = DISCOVER_CANCEL_GEN.load(Ordering::SeqCst);
+        assert!(!discover_cancelled(before));
+        cancel_discover();
+        assert!(discover_cancelled(before), "a running scan must stop");
+        let after = DISCOVER_CANCEL_GEN.load(Ordering::SeqCst);
+        assert!(
+            !discover_cancelled(after),
+            "a scan that starts after the cancel must run"
+        );
+        cancel_discover();
+        cancel_discover();
+        assert!(discover_cancelled(after));
+        assert_eq!(DISCOVER_STOPPED, "Scan stopped.");
+    }
+
+    #[test]
+    fn cast_discover_cancel_is_a_sync_command_with_a_permission() {
+        // Sync on purpose: it must run before a later cast_discover starts (see lib.rs).
+        let lib = include_str!("lib.rs").replace("\r\n", "\n");
+        let at = lib
+            .find("\nfn cast_discover_cancel(")
+            .expect("cast_discover_cancel in lib.rs");
+        let attr = lib[..at].rfind("#[tauri::command").expect("command attribute");
+        assert_eq!(lib[attr..at].trim(), "#[tauri::command]");
+        assert!(lib.contains("            cast_discover_cancel,\n"));
+        let perms = include_str!("../permissions/launch.toml");
+        assert!(perms.contains("identifier = \"allow-cast-discover-cancel\""));
+        assert!(perms.contains("commands.allow = [\"cast_discover_cancel\"]"));
+        let caps = include_str!("../capabilities/default.json");
+        assert!(caps.contains("\"allow-cast-discover-cancel\""));
     }
 
     #[test]
@@ -10511,6 +10861,7 @@ mod tests {
 
     #[test]
     fn starting_a_cast_with_no_prior_session_writes_no_disconnect_line() {
+        let _range = hold_loopback_range();
         let log = LogDir::new();
         let state = CastState::loopback_for_tests();
         let err = state
@@ -10533,7 +10884,8 @@ mod tests {
     }
 
     #[test]
-    fn start_lan_uses_an_ephemeral_port_when_the_cast_range_is_busy() {
+    fn start_ranged_falls_back_off_range_in_tests_when_the_cast_range_is_busy() {
+        let _range = hold_loopback_range();
         assert!(MediaHttp::start_lan(Ipv4Addr::LOCALHOST).is_err());
         let mut missing: Vec<_> = (CAST_PORT_LO..=CAST_PORT_HI).collect();
         let port_count = missing.len();
@@ -10554,6 +10906,12 @@ mod tests {
         }
 
         if !missing.is_empty() {
+            // Another process holds a Cast port. CI sets this so a SKIP cannot pass silently.
+            assert!(
+                std::env::var_os("SLIDEX_REQUIRE_BUSY_RANGE").is_none(),
+                "held only {} of {port_count} Cast ports and SLIDEX_REQUIRE_BUSY_RANGE is set",
+                listeners.len()
+            );
             eprintln!(
                 "SKIP off-range assert: held {} of {port_count} Cast ports",
                 listeners.len()
@@ -10562,6 +10920,10 @@ mod tests {
         let server = MediaHttp::start_ranged(Ipv4Addr::LOCALHOST).expect("bind on loopback");
         assert_eq!(server.bind_ip, Ipv4Addr::LOCALHOST);
         if missing.is_empty() {
+            // The release path: the whole range busy is an error, with no ephemeral fallback.
+            let release = MediaHttp::bind_on(Ipv4Addr::LOCALHOST, CAST_PORT_LO..=CAST_PORT_HI);
+            let message = release.err().expect("a busy range must not bind in release");
+            assert!(message.starts_with("Could not bind the Cast media server"), "{message}");
             assert!(!(CAST_PORT_LO..=CAST_PORT_HI).contains(&server.port));
             eprintln!(
                 "PASS off-range assert: held {port_count} of {port_count} Cast ports, bound 127.0.0.1:{}",
@@ -10605,8 +10967,8 @@ mod tests {
         assert!(!tests.contains(&format!("{}(", "snapshot_ifaces")));
         for args in tests.split(&format!("{}(", "StallPeer::bind")).skip(1) {
             assert!(
-                args.starts_with("Ipv4Addr::LOCALHOST)"),
-                "non-loopback StallPeer bind"
+                args.starts_with(")"),
+                "StallPeer::bind takes no address: it always binds 127.0.0.1"
             );
         }
         for bind in ["TcpListener::bind", "UdpSocket::bind"] {
@@ -10625,10 +10987,11 @@ mod tests {
 
     #[test]
     fn session_ready_timeout_logs_source_timeout_and_sets_status_error() {
+        let _range = hold_loopback_range();
         assert!(CastOrigin::parse("timeout").is_err());
         assert_eq!(CastOrigin::Timeout.as_str(), "timeout");
         let log = LogDir::new();
-        let peer = StallPeer::bind(Ipv4Addr::LOCALHOST);
+        let peer = StallPeer::bind();
         let port = peer.port;
         let state = CastState::loopback_for_tests();
         let started = Instant::now();
@@ -10773,8 +11136,9 @@ mod tests {
 
     #[test]
     fn cancel_during_connect_resets_so_cast_can_be_retried() {
+        let _range = hold_loopback_range();
         let _log = LogDir::new();
-        let peer = StallPeer::bind(Ipv4Addr::LOCALHOST);
+        let peer = StallPeer::bind();
         let port = peer.port;
         let state = Arc::new(CastState::loopback_for_tests());
         let state_t = Arc::clone(&state);
