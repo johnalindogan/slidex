@@ -924,6 +924,9 @@ if (process.platform === 'win32') {
   assertFixture('hand-added rules for another exe', runFixture(sysDir, apostrophe, handRules('C:\\Other\\slideshowpro.exe')), 'status=nomatch');
   const handBlocked = [...handRules(apostrophe), ...promptRule(apostrophe, 'Block')];
   assertFixture('hand-added rules plus a Private block rule', runFixture(sysDir, apostrophe, handBlocked), 'status=nomatch');
+  // N2: a Private Block rule also turns off a match by the installer's own names.
+  const namedBlocked = [...ruleRecord(apostrophe, 'Private', 'LocalSubnet'), ...promptRule(apostrophe, 'Block')];
+  assertFixture("installer-named rules plus a Private block rule", runFixture(sysDir, apostrophe, namedBlocked), 'status=nomatch');
   console.log('CAST_FIREWALL_PS1_FIXTURES=ok');
 }
 

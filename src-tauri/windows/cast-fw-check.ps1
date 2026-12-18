@@ -190,18 +190,23 @@ try {
     if (Test-CastRecord $rec $MdnsName 'UDP' $UdpPort $ExePath) { $mdnsOk = $true }
   }
   $appRecords = $null
-  if (-not ($mediaOk -and $mdnsOk)) {
+  # N2: read every rule for this exe, also when the installer's names match, so a
+  # Private Block rule (which Windows lets win) is seen in every case.
+  $blocked = $false
+  try {
+    $appRecords = @(Get-AppRecords $ExePath $Fixture)
+    $blocked = [bool](Test-AppBlocked $appRecords $ExePath)
+  } catch {
+    $appRecords = $null
+  }
+  if ($blocked) {
+    $mediaOk = $false
+    $mdnsOk = $false
+  } elseif (-not ($mediaOk -and $mdnsOk) -and $null -ne $appRecords) {
     # Not a full match by the installer's names: look at every rule for this exe.
-    try {
-      $appRecords = @(Get-AppRecords $ExePath $Fixture)
-      if (-not (Test-AppBlocked $appRecords $ExePath)) {
-        foreach ($rec in $appRecords) {
-          if (Test-CastRecord $rec $MediaName 'TCP' $TcpPorts $ExePath $true) { $mediaOk = $true }
-          if (Test-CastRecord $rec $MdnsName 'UDP' $UdpPort $ExePath $true) { $mdnsOk = $true }
-        }
-      }
-    } catch {
-      $appRecords = $null
+    foreach ($rec in $appRecords) {
+      if (Test-CastRecord $rec $MediaName 'TCP' $TcpPorts $ExePath $true) { $mediaOk = $true }
+      if (Test-CastRecord $rec $MdnsName 'UDP' $UdpPort $ExePath $true) { $mdnsOk = $true }
     }
   }
   if ($mediaOk -and $mdnsOk) { Write-Output 'status=match' }

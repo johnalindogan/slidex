@@ -61,9 +61,10 @@ const SESSION_READY_WAIT: Duration = Duration::from_secs(20);
 /// This budget is TCP + TLS only. The TV accept prompt and receiver launch use
 /// `LAUNCH_DEADLINE` after the link is open, so a prompt is not cut off at 15 s.
 pub const CONNECT_ATTEMPT_WAIT: Duration = Duration::from_secs(15);
-/// Link budget plus the launch/prompt budget. The UI stops its 15 s clock when
-/// `cast://link-open` fires, which is before `launch_receiver`.
-pub const CONNECT_READY_WAIT: Duration = Duration::from_secs(30);
+/// Link budget plus the launch/prompt budget, with room for one LAUNCH retry.
+/// The UI stops its 15 s clock when `cast://link-open` fires, which is before
+/// `launch_receiver`.
+pub const CONNECT_READY_WAIT: Duration = Duration::from_secs(45);
 const NS_RECEIVER: &str = "urn:x-cast:com.google.cast.receiver";
 const NS_MEDIA: &str = "urn:x-cast:com.google.cast.media";
 const CAST_LOG_MAX: u64 = 1_000_000;
@@ -141,6 +142,10 @@ fn log_disconnect_once(flag: &AtomicBool, detail: &str) {
 
 pub const LAUNCH_TIMEOUT_MESSAGE: &str =
     "The TV didn't answer the launch request. Make sure it's on and try again.";
+/// After the first LAUNCH gets no answer, SlideX sends LAUNCH one more time (a TV that was
+/// idle can miss the first one). This is the message when the retry gets no answer either.
+pub const LAUNCH_RETRY_TIMEOUT_MESSAGE: &str =
+    "The TV didn't answer the launch request. The TV may be asleep. Make sure it's on and try again.";
 /// The control channel is up, but the TV did not fetch the slide or did not answer a media command.
 pub const MEDIA_FETCH_MESSAGE: &str =
     "The TV couldn't load the media from this PC. Check that the PC and TV are on the same network and that SlideX's Cast firewall rules are allowed.";
@@ -902,6 +907,10 @@ fn empty_discover(
     }
 }
 
+/// The cancel is global to the process: `cancel_discover` stops every running scan, not
+/// only the scan of one caller. Today only the Cast panel starts scans. A second scan
+/// caller needs its own per-caller token, so one caller's Close cannot stop the other's scan.
+///
 /// Bumped by [`cancel_discover`]. A running scan remembers the value it started with and
 /// stops early when the value changes. A scan that starts after the bump is not affected.
 static DISCOVER_CANCEL_GEN: AtomicU64 = AtomicU64::new(0);
@@ -3694,11 +3703,16 @@ impl CastLink {
     }
 
     fn launch_receiver(&mut self) -> Result<(), String> {
-        let request_id = self.mm.generate_request_id().get();
-        self.send_json(NS_RECEIVER, "receiver-0", &launch_payload(request_id))
-            .map_err(|e| connect_fail(map_launch_failure(&e.to_string())))?;
-        cast_log("launch", &format!("requestId={request_id} appId=CC1AD845"));
-        let app = self.wait_launch(request_id).map_err(connect_fail)?;
+        let app = match self.launch_once(false) {
+            Ok(app) => app,
+            // The first LAUNCH got no answer. A TV that was idle can miss it, so send
+            // LAUNCH one more time. Not after Cancel, and not after a LAUNCH_ERROR.
+            Err(err) if err == LAUNCH_TIMEOUT_MESSAGE && !self.cancelled() => {
+                cast_log("launch_retry", "reason=timeout attempt=2");
+                self.launch_once(true)?
+            }
+            Err(err) => return Err(err),
+        };
         self.connection
             .connect(app.transport_id.as_str())
             .map_err(|e| connect_fail(format!("Could not connect to the TV player ({e}).")))?;
@@ -3706,6 +3720,20 @@ impl CastLink {
         self.transport_id = app.transport_id;
         self.session_id = app.session_id;
         Ok(())
+    }
+
+    fn launch_once(&mut self, retry: bool) -> Result<Application, String> {
+        let request_id = self.mm.generate_request_id().get();
+        self.send_json(NS_RECEIVER, "receiver-0", &launch_payload(request_id))
+            .map_err(|e| connect_fail(map_launch_failure(&e.to_string())))?;
+        cast_log("launch", &format!("requestId={request_id} appId=CC1AD845"));
+        self.wait_launch(request_id, retry).map_err(|e| {
+            connect_fail(if retry && e == LAUNCH_TIMEOUT_MESSAGE {
+                LAUNCH_RETRY_TIMEOUT_MESSAGE.to_string()
+            } else {
+                e
+            })
+        })
     }
 
     fn log_load(
@@ -3801,16 +3829,21 @@ impl CastLink {
     }
 
     /// CONNECT receiver-0, then LAUNCH, then wait for that requestId.
-    fn wait_launch(&self, request_id: u32) -> Result<Application, String> {
+    fn wait_launch(&self, request_id: u32, retry: bool) -> Result<Application, String> {
+        let timeout = if retry {
+            LAUNCH_RETRY_TIMEOUT_MESSAGE
+        } else {
+            LAUNCH_TIMEOUT_MESSAGE
+        };
         self.wait_matching(
             LAUNCH_DEADLINE,
-            WaitMsg::Text(LAUNCH_TIMEOUT_MESSAGE),
+            WaitMsg::Text(timeout),
             WaitExpect::Launch(request_id),
         )
         .and_then(|hit| match hit {
             Waited::Launched(app) => Ok(app),
             Waited::Loaded(_) | Waited::LoadRejected { .. } | Waited::Media(_) => {
-                Err(LAUNCH_TIMEOUT_MESSAGE.to_string())
+                Err(timeout.to_string())
             }
         })
     }
@@ -4534,6 +4567,15 @@ fn cast_log_dir() -> PathBuf {
     if let Some(dir) = CAST_LOG_OVERRIDE.with(|slot| slot.borrow().clone()) {
         return dir;
     }
+    // Test builds never write to the real app log folder. CAST_LOG_OVERRIDE is
+    // thread-local, so a test that did not set it, or a worker thread that did not
+    // inherit it, used to fall through to %LOCALAPPDATA%. One process-wide temp
+    // folder catches all of those. An explicit override still wins (above).
+    #[cfg(test)]
+    {
+        test_cast_log_dir()
+    }
+    #[cfg(not(test))]
     match std::env::var_os("LOCALAPPDATA") {
         Some(local) => PathBuf::from(local)
             .join("com.johnalindogan.slideshowpro")
@@ -4542,6 +4584,18 @@ fn cast_log_dir() -> PathBuf {
             .join("com.johnalindogan.slideshowpro")
             .join("logs"),
     }
+}
+
+/// The one temp log folder for this test process: <temp>/slidex-cast-log-tests-<pid>/logs.
+#[cfg(test)]
+fn test_cast_log_dir() -> PathBuf {
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        std::env::temp_dir()
+            .join(format!("slidex-cast-log-tests-{}", std::process::id()))
+            .join("logs")
+    })
+    .clone()
 }
 
 fn cast_log_path_in(local_app_data: &Path) -> PathBuf {
@@ -5108,7 +5162,7 @@ impl CastState {
     ) -> Result<CastConnectInfo, String> {
         debug_assert_eq!(
             CONNECT_READY_WAIT,
-            CONNECT_ATTEMPT_WAIT + LAUNCH_DEADLINE
+            CONNECT_ATTEMPT_WAIT + LAUNCH_DEADLINE + LAUNCH_DEADLINE
         );
         self.connect_wait(host, port, name, CONNECT_READY_WAIT, link_open)
     }
@@ -6207,18 +6261,7 @@ pub fn firewall_status_from_output(text: &str) -> CastFirewallStatus {
 fn firewall_log_text(text: &str) -> String {
     let lines: Vec<String> = text
         .lines()
-        .map(|line| {
-            line.split_whitespace()
-                .map(|word| {
-                    if word.contains('\\') || word.contains('/') {
-                        "<path>"
-                    } else {
-                        word
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(" ")
-        })
+        .map(scrub_paths_in_line)
         .filter(|line| !line.is_empty())
         .collect();
     let joined = if lines.is_empty() {
@@ -6227,6 +6270,38 @@ fn firewall_log_text(text: &str) -> String {
         lines.join(" | ")
     };
     joined.replace('"', "'").chars().take(240).collect()
+}
+
+/// One log line with paths masked. From the first word that starts a path (a drive
+/// letter such as `C:\`, or a leading `\` or `/`) to the end of the line, the text
+/// becomes `<path>`. That also masks the later words of a path with spaces, such as
+/// `C:\Users\Juan dela Cruz\...`. A word with a slash that does not start a path is
+/// still masked on its own.
+fn scrub_paths_in_line(line: &str) -> String {
+    let words: Vec<&str> = line.split_whitespace().collect();
+    let starts_path = |word: &str| {
+        let w = word.trim_start_matches(['"', '\'', '(', '[']);
+        let b = w.as_bytes();
+        w.starts_with('\\')
+            || w.starts_with('/')
+            || (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/'))
+    };
+    if let Some(at) = words.iter().position(|w| starts_path(w)) {
+        let mut kept: Vec<&str> = words[..at].to_vec();
+        kept.push("<path>");
+        return kept.join(" ");
+    }
+    words
+        .iter()
+        .map(|word| {
+            if word.contains('\\') || word.contains('/') {
+                "<path>"
+            } else {
+                word
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 pub fn parse_firewall_script_output(text: &str) -> CastFirewallStatus {
@@ -6298,13 +6373,17 @@ pub fn parse_firewall_report(text: &str, exe: &str) -> CastFirewallStatus {
     for value in &records {
         let media_name = Some(FW_MEDIA_RULE);
         let mdns_name = Some(FW_MDNS_RULE);
-        if firewall_json_matches(value, exe, media_name, "TCP", &ports)
-            || (!blocked && firewall_json_matches(value, exe, None, "TCP", &ports))
+        // N2: Windows lets a Block rule win, so a Private Block rule for this program
+        // makes the rules unusable, also when they carry the installer's own names.
+        if !blocked
+            && (firewall_json_matches(value, exe, media_name, "TCP", &ports)
+                || firewall_json_matches(value, exe, None, "TCP", &ports))
         {
             media_ok = true;
         }
-        if firewall_json_matches(value, exe, mdns_name, "UDP", "5353")
-            || (!blocked && firewall_json_matches(value, exe, None, "UDP", "5353"))
+        if !blocked
+            && (firewall_json_matches(value, exe, mdns_name, "UDP", "5353")
+                || firewall_json_matches(value, exe, None, "UDP", "5353"))
         {
             mdns_ok = true;
         }
@@ -6366,7 +6445,8 @@ fn field_enabled(value: &serde_json::Value) -> bool {
 }
 
 fn normalize_program_path(path: &str) -> String {
-    let mut p = path.trim().replace('/', "\\");
+    let expanded = expand_env_vars(path);
+    let mut p = expanded.trim().replace('/', "\\");
     let lower = p.to_ascii_lowercase();
     if lower.starts_with(r"\\?\unc\") {
         p = format!(r"\\{}", &p[8..]);
@@ -6410,6 +6490,47 @@ fn protocol_match(got: &str, expect: &str) -> bool {
 fn ports_match(got: &str, expect: &str) -> bool {
     let compact = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
     compact(got).eq_ignore_ascii_case(&compact(expect))
+}
+
+/// Expand Windows `%NAME%` variables in a program path, like
+/// `[Environment]::ExpandEnvironmentVariables` in cast-fw-check.ps1. Names are
+/// case-insensitive. An unknown name, or a `%` with no closing `%`, stays as it is.
+fn expand_env_vars(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    let mut rest = path;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        match after.find('%') {
+            Some(end) if end > 0 => {
+                let name = &after[..end];
+                match lookup_env_ignore_case(name) {
+                    Some(value) => out.push_str(&value),
+                    None => {
+                        out.push('%');
+                        out.push_str(name);
+                        out.push('%');
+                    }
+                }
+                rest = &after[end + 1..];
+            }
+            _ => {
+                out.push('%');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn lookup_env_ignore_case(name: &str) -> Option<String> {
+    if let Some(v) = std::env::var_os(name) {
+        return Some(v.to_string_lossy().into_owned());
+    }
+    std::env::vars_os()
+        .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.to_string_lossy().into_owned())
 }
 
 /// An enabled inbound Block rule for this program that covers the Private profile.
@@ -8817,13 +8938,19 @@ mod tests {
         ];
         let with_block = fw_report(&[hand[0].clone(), hand[1].clone(), block.clone()]);
         assert_eq!(parse_firewall_report(&with_block, exe).state, "missing");
-        // The installer's own rules keep matching, as before.
+        // N2: the installer's own rules do not count either while a Private Block rule exists.
         let own = fw_report(&[
             fw_rule(FW_MEDIA_RULE, "TCP", "30200-30215"),
             fw_rule(FW_MDNS_RULE, "UDP", "5353"),
             block.clone(),
         ]);
-        assert_eq!(parse_firewall_report(&own, exe).state, "added");
+        assert_eq!(parse_firewall_report(&own, exe).state, "missing");
+        // Without the Block rule the installer's rules still match.
+        let own_ok = fw_report(&[
+            fw_rule(FW_MEDIA_RULE, "TCP", "30200-30215"),
+            fw_rule(FW_MDNS_RULE, "UDP", "5353"),
+        ]);
+        assert_eq!(parse_firewall_report(&own_ok, exe).state, "added");
         // A Public-only block does not matter on Private networks.
         let mut public_block = block;
         public_block["profile"] = "Public".into();
@@ -8856,6 +8983,45 @@ mod tests {
     }
 
     #[test]
+    fn firewall_log_masks_a_path_with_spaces_to_the_end_of_the_line() {
+        let line = firewall_log_text(
+            r"query failed: cannot read C:\Users\Sample Person Name\cast-fw-check.ps1 denied",
+        );
+        assert_eq!(line, "query failed: cannot read <path>");
+        assert!(!line.contains("Person"), "{line}");
+        let unc = firewall_log_text(r"open \\server\share name\x.ps1 failed");
+        assert_eq!(unc, "open <path>");
+        let quoted = firewall_log_text(r#"open "D:\My Folder\a.ps1" failed"#);
+        assert_eq!(quoted, "open <path>");
+        // No path: the line stays as it is.
+        assert_eq!(firewall_log_text("status=nomatch"), "status=nomatch");
+    }
+
+    #[test]
+    fn firewall_report_expands_env_vars_in_the_program_path_like_the_script() {
+        let exe = FW_TEST_EXE;
+        let (head, tail) = exe.split_once("\\Users\\").expect("test exe under Users");
+        let _ = head;
+        std::env::set_var("SLIDEX_TEST_FW_USERS", format!("{head}\\Users"));
+        let mut tcp_env = fw_rule(FW_MEDIA_RULE, "TCP", "30200-30215");
+        let mut udp_env = fw_rule(FW_MDNS_RULE, "UDP", "5353");
+        tcp_env["program"] = format!("%SLIDEX_TEST_FW_USERS%\\{tail}").into();
+        // Names are case-insensitive, as in Windows.
+        udp_env["program"] = format!("%slidex_test_fw_users%\\{tail}").into();
+        let report = fw_report(&[tcp_env, udp_env]);
+        let state = parse_firewall_report(&report, exe).state;
+        std::env::remove_var("SLIDEX_TEST_FW_USERS");
+        assert_eq!(state, "added", "{report}");
+        // Unknown names and a lone % stay as they are.
+        assert_eq!(
+            expand_env_vars(r"%SLIDEX_NO_SUCH_VAR_XYZ%\a.exe"),
+            r"%SLIDEX_NO_SUCH_VAR_XYZ%\a.exe"
+        );
+        assert_eq!(expand_env_vars("100%"), "100%");
+        assert_eq!(expand_env_vars("a%%b"), "a%%b");
+    }
+
+    #[test]
     fn firewall_check_output_is_written_to_cast_log_without_paths() {
         let log = LogDir::new();
         let status = firewall_status_from_output("status=nomatch\r\napp_rule=allow\r\n");
@@ -8874,7 +9040,9 @@ mod tests {
         );
         assert_eq!(status.state, "unknown");
         let written = log.text();
-        assert!(written.contains("query failed: Access is denied. <path> and <path>"), "{written}");
+        // From the first path to the end of the line is masked (batch 6 N3).
+        assert!(written.contains("query failed: Access is denied. <path>"), "{written}");
+        assert!(!written.contains("/tmp"), "{written}");
         assert!(!written.contains("Users"), "{written}");
         assert!(!written.contains("redacted"), "{written}");
         assert!(!written.contains('\\'), "{written}");
@@ -8995,6 +9163,8 @@ mod tests {
         /// PLAY is answered with this type instead of MEDIA_STATUS.
         /// `ERROR` is a raw reply with no detailedErrorCode.
         play_reply: Option<&'static str>,
+        /// The first N LAUNCH requests get no answer (a TV that was idle).
+        ignore_launches: u32,
     }
 
     impl Default for FakeScript {
@@ -9012,6 +9182,7 @@ mod tests {
                 load_bare_error: false,
                 media_bare_error: false,
                 play_reply: None,
+                ignore_launches: 0,
             }
         }
     }
@@ -9329,6 +9500,7 @@ mod tests {
         let mut transport_up = false;
         let mut awaiting_pong = false;
         let mut launch_id = 0u32;
+        let mut launches = 0u32;
         let mut loads = 0u32;
         let mut next_media_session: i32 = 7;
         let mut due: Vec<DueIdle> = Vec::new();
@@ -9385,6 +9557,11 @@ mod tests {
             if typ == "LAUNCH" {
                 let id = value.get("requestId").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
                 note_trace(traces, &format!("launch {id}"));
+                launches += 1;
+                if launches <= script.ignore_launches {
+                    note_trace(traces, "launch-ignored");
+                    continue;
+                }
                 if let Some(reason) = script.launch_error {
                     let body = serde_json::json!({
                         "requestId": id,
@@ -9851,6 +10028,33 @@ mod tests {
     }
 
     #[test]
+    fn tests_write_cast_log_to_a_temp_folder_not_the_real_app_folder() {
+        // No override on this thread: the default in a test build is the process temp folder.
+        CAST_LOG_OVERRIDE.with(|slot| *slot.borrow_mut() = None);
+        let dir = cast_log_dir();
+        assert!(dir.starts_with(std::env::temp_dir()), "{}", dir.display());
+        assert!(
+            dir.to_string_lossy().contains("slidex-cast-log-tests-"),
+            "{}",
+            dir.display()
+        );
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            let real = PathBuf::from(local).join("com.johnalindogan.slideshowpro");
+            assert!(!dir.starts_with(&real), "{}", dir.display());
+        }
+        // A worker thread that never inherited an override lands in the same temp folder.
+        let other = std::thread::spawn(cast_log_dir).join().unwrap();
+        assert_eq!(other, dir);
+        // A line written with no override goes to that temp folder.
+        cast_log("test_log_dir", "probe");
+        let text = std::fs::read_to_string(dir.join("cast.log")).unwrap_or_default();
+        assert!(text.contains("test_log_dir probe"), "{text}");
+        // An explicit override still wins.
+        let own = LogDir::new();
+        assert_eq!(cast_log_dir(), own.0);
+    }
+
+    #[test]
     fn cast_log_is_under_localappdata_names_the_lan_host_and_stays_under_one_megabyte() {
         let base = Path::new(r"C:\Users\qa\AppData\Local");
         let path = cast_log_path_in(base);
@@ -10045,6 +10249,41 @@ mod tests {
             "{}",
             fake.trace_text()
         );
+    }
+
+    #[test]
+    fn launch_is_retried_once_when_the_first_launch_gets_no_answer() {
+        let _log = LogDir::new();
+        let fake = spawn_fake(FakeScript {
+            ignore_launches: 1,
+            ..FakeScript::default()
+        });
+        let (ip, port) = fake.host_port();
+        let mut link = CastLink::connect(ip, port).unwrap();
+        let started = Instant::now();
+        link.launch_receiver().expect("the second LAUNCH is answered");
+        let took = started.elapsed();
+        assert!(took >= LAUNCH_DEADLINE, "the first wait must run out: {took:?}");
+        assert!(took < LAUNCH_DEADLINE + Duration::from_secs(8), "{took:?}");
+        let trace = fake.trace_text();
+        assert_eq!(trace.matches("launch-ignored").count(), 1, "{trace}");
+        assert_eq!(trace.matches("launch ").count(), 2, "{trace}");
+    }
+
+    #[test]
+    fn launch_retry_that_also_gets_no_answer_says_the_tv_may_be_asleep() {
+        let _log = LogDir::new();
+        let fake = spawn_fake(FakeScript {
+            ignore_launches: 5,
+            ..FakeScript::default()
+        });
+        let (ip, port) = fake.host_port();
+        let mut link = CastLink::connect(ip, port).unwrap();
+        let err = link.launch_receiver().unwrap_err();
+        assert_eq!(err, LAUNCH_RETRY_TIMEOUT_MESSAGE);
+        assert!(err.contains("may be asleep"), "{err}");
+        let trace = fake.trace_text();
+        assert_eq!(trace.matches("launch ").count(), 2, "exactly one retry: {trace}");
     }
 
     #[test]
@@ -11120,7 +11359,7 @@ mod tests {
     #[test]
     fn connect_attempt_is_fifteen_seconds_and_idle_cancel_leaves_cast_idle() {
         assert_eq!(CONNECT_ATTEMPT_WAIT, Duration::from_secs(15));
-        assert_eq!(CONNECT_READY_WAIT, CONNECT_ATTEMPT_WAIT + LAUNCH_DEADLINE);
+        assert_eq!(CONNECT_READY_WAIT, CONNECT_ATTEMPT_WAIT + LAUNCH_DEADLINE + LAUNCH_DEADLINE);
         let src = include_str!("cast.rs");
         let body = src.split("fn run_session").nth(1).expect("run_session");
         let link_at = body.find("if let Some(tx) = link_open").expect("link signal");
@@ -11189,7 +11428,14 @@ mod tests {
         );
         let retry_elapsed = retry_started.elapsed();
         assert!(retry.is_err(), "a retry must run instead of staying stuck");
-        assert_eq!(peer.accepted(), 2, "the retry must reach the TV again");
+        // fl1 (N5): the stall peer counts an accept in its poll loop (every 10 ms), so a
+        // single read right after the retry returned could see 1 and fail. Wait for the
+        // count instead. The assertion is the same: the retry reached the TV, exactly once.
+        assert_eq!(
+            peer.wait_accepted(2, Duration::from_secs(5)),
+            2,
+            "the retry must reach the TV again"
+        );
         assert_eq!(
             peer.wait_closed_by_app(2, Duration::from_secs(2)),
             2,
