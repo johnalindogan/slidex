@@ -1528,21 +1528,30 @@ test('the cast banner follows status immediately and shows Paused', () => {
   assert.match(html, /SlideXCore\.castBannerText/);
 });
 
-test('the missing firewall rules message is shown before the panel opens', async () => {
+test('batch 6 FW1: the firewall line says "Checking firewall…" until the check returns', async () => {
   const html = fs.readFileSync(new URL('./SlideShowPro.html', import.meta.url), 'utf8');
   const sentence = 'No Private inbound rule for slideshowpro.exe. Cast needs TCP 30200-30215 and UDP 5353 on private networks. Re-run the installer and accept the Windows prompt.';
   const markup = html.slice(html.indexOf('id="castFirewall"'), html.indexOf('id="castFirewall"') + 400);
-  assert.match(markup, new RegExp(sentence.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  assert.match(markup, /id="castFirewall">Checking firewall…<\/div>/);
+  assert.doesNotMatch(markup, /No Private inbound rule/);
   const refresh = html.slice(html.indexOf('function refreshFirewall'), html.indexOf('function watchNetwork'));
+  // Every check starts from "Checking firewall…", also when the panel opens again.
+  assert.match(refresh, /firewallEl\.textContent = FW_CHECKING;/);
+  assert.ok(refresh.indexOf('FW_CHECKING;') < refresh.indexOf('call("cast_firewall_status")'));
+  assert.match(html, /var FW_CHECKING = "Checking firewall…";/);
+  assert.ok(html.includes('var FW_MISSING = "' + sentence + '";'), 'the missing-rules sentence is kept');
+  // A failed check falls back to the missing-rules sentence, and not after Close.
   const catchBody = refresh.slice(refresh.indexOf('.catch'));
-  assert.doesNotMatch(catchBody, /textContent/);
-  assert.match(refresh, /\.catch\(function \(\) \{\s*\}\)/);
+  assert.match(catchBody, /if \(!panel\.classList\.contains\("open"\)\) return;/);
+  assert.match(catchBody, /firewallEl\.textContent = FW_MISSING;/);
   assert.match(refresh, /status=match/);
   assert.match(refresh, /status=present/);
   const sandbox = {
     Promise,
     panel: { classList: { contains: () => true } },
     firewallEl: { textContent: sentence },
+    FW_CHECKING: 'Checking firewall…',
+    FW_MISSING: sentence,
     call() {
       return Promise.resolve({
         state: 'added',
@@ -5686,7 +5695,7 @@ test('0.1.24 version: every version file says 0.1.24, none says 0.1.23, and the 
   assert.equal(lock.version, '0.1.24');
   assert.equal(lock.packages[''].version, '0.1.24');
   const tauri = JSON.parse(read('./src-tauri/tauri.conf.json'));
-  assert.equal('SlideX_' + tauri.version + '_x64-setup.exe', 'SlideX_0.1.24_x64-setup.exe', 'CI names the installer from productName and version');
+  assert.equal('SlideX_' + tauri.version + '_x64-setup.exe', 'SlideX_0.1.24_x64-setup.exe', 'the installer name comes from productName and version');
   assert.equal(tauri.productName, 'SlideX');
   for (const p of ['./package.json', './package-lock.json', './src-tauri/tauri.conf.json', './src-tauri/Cargo.toml']) {
     assert.doesNotMatch(read(p), /0\.1\.23/, p);
@@ -5879,18 +5888,19 @@ test('0.1.24 rv2: late firewall and encoder results after Close change nothing',
   const encoder = rt.getEl('castEncoder');
   encoder.querySelector = (selector) => (selector.includes('h264_nvenc') ? {} : null);
   encoder.value = 'libx264';
-  const sentence = 'No Private inbound rule for slideshowpro.exe.';
-  firewall.textContent = sentence;
+  firewall.textContent = 'No Private inbound rule for slideshowpro.exe.';
   const opener = rt.getEl('bcast');
 
   opener.handlers.click({ currentTarget: opener });
+  // Opening starts a new check, so the line shows "Checking firewall…" (batch 6 FW1).
+  assert.equal(firewall.textContent, 'Checking firewall…');
   rt.getEl('castClose').handlers.click();
   assert.ok(!panel.classList.contains('open'));
 
   rt.pendingFor('cast_firewall_status')[0].resolve({ state: 'added', detail: 'Rules are installed.' });
   rt.pendingFor('cast_get_tv_encoder')[0].resolve('h264_nvenc');
   await rt.tick();
-  assert.equal(firewall.textContent, sentence, 'a late firewall result must not rewrite the text');
+  assert.equal(firewall.textContent, 'Checking firewall…', 'a late firewall result must not rewrite the text');
   assert.equal(encoder.value, 'libx264', 'a late encoder result must not change the select');
 
   // While the panel is open, the same results still apply.
@@ -5900,6 +5910,24 @@ test('0.1.24 rv2: late firewall and encoder results after Close change nothing',
   await rt.tick();
   assert.equal(firewall.textContent, 'Rules are installed.');
   assert.equal(encoder.value, 'h264_nvenc');
+});
+
+test('batch 6 FW1: a missing firewall result shows the missing-rules sentence after "Checking firewall…"', async () => {
+  const rt = castPanelRuntime();
+  const firewall = rt.getEl('castFirewall');
+  const missing = 'No Private inbound rule for slideshowpro.exe. Cast needs TCP 30200-30215 and UDP 5353 on private networks. Re-run the installer and accept the Windows prompt.';
+  rt.getEl('bcast').handlers.click({ currentTarget: rt.getEl('bcast') });
+  assert.equal(firewall.textContent, 'Checking firewall…');
+  rt.pendingFor('cast_firewall_status')[0].resolve({ state: 'missing', detail: missing });
+  await rt.tick();
+  assert.equal(firewall.textContent, missing);
+  // Open again: back to "Checking firewall…" until the new result.
+  rt.getEl('castClose').handlers.click();
+  rt.getEl('bcast').handlers.click({ currentTarget: rt.getEl('bcast') });
+  assert.equal(firewall.textContent, 'Checking firewall…');
+  rt.pendingFor('cast_firewall_status')[1].resolve({ state: 'added', detail: 'status=match' });
+  await rt.tick();
+  assert.equal(firewall.textContent, '');
 });
 
 test('0.1.24 N4: with no visible opener, Close drops focus instead of calling body.focus()', () => {

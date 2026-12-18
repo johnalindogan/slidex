@@ -95,10 +95,18 @@ fn fetch_ffmpeg_windows(manifest_dir: &std::path::Path) {
         panic!("ffmpeg pin mismatch for {version}: expected {archive_sha} got {got}");
     }
 
-    let seven = std::path::PathBuf::from(r"C:\Program Files\7-Zip\7z.exe");
+    // N6: SLIDEX_7Z names another 7z.exe when 7-Zip is not in the default folder.
+    let seven = match std::env::var_os("SLIDEX_7Z") {
+        Some(path) if !path.is_empty() => std::path::PathBuf::from(path),
+        _ => std::path::PathBuf::from(r"C:\Program Files\7-Zip\7z.exe"),
+    };
     if !seven.is_file() {
-        panic!("7-Zip is required to unpack pinned ffmpeg");
+        panic!(
+            "7-Zip is required to unpack pinned ffmpeg (looked for {}). Install 7-Zip or set SLIDEX_7Z to the full path of 7z.exe",
+            seven.display()
+        );
     }
+    println!("cargo:rerun-if-env-changed=SLIDEX_7Z");
     let extract = out_dir.join(format!("ffmpeg-{version}"));
     let _ = std::fs::remove_dir_all(&extract);
     std::fs::create_dir_all(&extract).unwrap_or_else(|e| panic!("create ffmpeg extract dir: {e}"));
