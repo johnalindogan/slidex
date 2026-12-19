@@ -6568,3 +6568,318 @@ test('sync offset shifts slide changes later by the speaker lag, clamped and sav
   assert.match(html, /\(savedOffsetMs === syncOffsetMs \? ' \\u00b7 Saved' : ''\)/);
   assert.equal((html.match(/el\('musicOffsetLbl'\)\.textContent = offsetLabel\(\);/g) || []).length, 3);
 });
+
+/* ==========================================================================
+   Phase 2 PR A: 3D music-reactive particles unit tests
+   ========================================================================== */
+
+test('particles: computeHeuristicDepth returns normalized [0, 1] depth, deterministic, center subject > dark corner', () => {
+  const w = 32, h = 24;
+  const rgba = new Uint8ClampedArray(w * h * 4);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const dx = (x - w * 0.5) / (w * 0.25);
+      const dy = (y - h * 0.58) / (h * 0.25);
+      const inSubject = (dx * dx + dy * dy) < 1;
+      const v = inSubject ? 235 : 20;
+      const p = (y * w + x) * 4;
+      rgba[p] = v; rgba[p + 1] = v; rgba[p + 2] = v; rgba[p + 3] = 255;
+    }
+  }
+  const d1 = C.computeHeuristicDepth(rgba, w, h);
+  const d2 = C.computeHeuristicDepth(rgba, w, h);
+  assert.equal(d1.width, w);
+  assert.equal(d1.height, h);
+  assert.equal(d1.source, 'heuristic');
+  assert.equal(d1.data.length, w * h);
+  let minV = Infinity, maxV = -Infinity;
+  for (let i = 0; i < d1.data.length; i++) {
+    assert.ok(Number.isFinite(d1.data[i]), 'depth must be finite');
+    assert.ok(d1.data[i] >= 0 && d1.data[i] <= 1, 'depth in [0, 1]');
+    assert.equal(d1.data[i], d2.data[i], 'deterministic output');
+    if (d1.data[i] < minV) minV = d1.data[i];
+    if (d1.data[i] > maxV) maxV = d1.data[i];
+  }
+  assert.ok(minV <= 0.01 && maxV >= 0.99, 'spans [0, 1]');
+  const centerIdx = Math.floor(h * 0.58) * w + Math.floor(w * 0.5);
+  assert.ok(d1.data[centerIdx] > d1.data[0] + 0.3, 'bright center subject sits closer than dark corner');
+});
+
+test('particles: computeHeuristicDepth handles 0x0, 1x1, extreme aspect ratios, and flat images', () => {
+  const empty = C.computeHeuristicDepth(new Uint8ClampedArray(0), 0, 0);
+  assert.equal(empty.data.length, 0);
+
+  const one = C.computeHeuristicDepth(new Uint8ClampedArray([100, 120, 140, 255]), 1, 1);
+  assert.equal(one.width, 1);
+  assert.equal(one.height, 1);
+  assert.equal(one.data[0], 0.5);
+
+  const wide = new Uint8ClampedArray(120 * 1 * 4);
+  for (let i = 0; i < 120; i++) { wide[i * 4] = i * 2; wide[i * 4 + 3] = 255; }
+  const dWide = C.computeHeuristicDepth(wide, 120, 1);
+  assert.equal(dWide.data.length, 120);
+  assert.ok(dWide.data.every((v) => Number.isFinite(v) && v >= 0 && v <= 1));
+
+  const tall = new Uint8ClampedArray(1 * 120 * 4);
+  for (let i = 0; i < 120; i++) { tall[i * 4 + 1] = i * 2; tall[i * 4 + 3] = 255; }
+  const dTall = C.computeHeuristicDepth(tall, 1, 120);
+  assert.equal(dTall.data.length, 120);
+  assert.ok(dTall.data.every((v) => Number.isFinite(v) && v >= 0 && v <= 1));
+
+  // Uniform flat image with zero prior weight -> constant 0.5 without NaN
+  const flat = new Uint8ClampedArray(8 * 8 * 4).fill(128);
+  const dFlat = C.computeHeuristicDepth(flat, 8, 8, { priorWeight: 0 });
+  assert.ok(dFlat.data.every((v) => Math.abs(v - 0.5) < 1e-6));
+});
+
+test('particles: flatDepthMap, depthCacheKey, and bounded LRU cache', () => {
+  const f = C.flatDepthMap(4, 3, 0.4);
+  assert.equal(f.source, 'flat');
+  assert.equal(f.data.length, 12);
+  assert.ok(f.data.every((v) => Math.abs(v - 0.4) < 1e-6));
+
+  const k1 = C.depthCacheKey({ id: 'a.jpg', size: 1024, lastModified: 99, width: 256, height: 144 });
+  const k2 = C.depthCacheKey({ id: 'a.jpg', size: 1024, lastModified: 99, width: 256, height: 144 });
+  const k3 = C.depthCacheKey({ id: 'b.jpg', size: 1024, lastModified: 99, width: 256, height: 144 });
+  assert.equal(k1, k2);
+  assert.notEqual(k1, k3);
+
+  const cache = C.createDepthCache(2);
+  cache.set('k1', { id: 1 });
+  cache.set('k2', { id: 2 });
+  assert.equal(cache.size(), 2);
+  // Touch k1 so k2 becomes least-recently-used
+  assert.deepEqual(cache.get('k1'), { id: 1 });
+  cache.set('k3', { id: 3 });
+  assert.equal(cache.size(), 2);
+  assert.equal(cache.has('k2'), false);
+  assert.equal(cache.has('k1'), true);
+  assert.equal(cache.has('k3'), true);
+});
+
+test('particles: extractAudioBands separates synthetic bass (60 Hz), mid (700 Hz), and treble (5000 Hz)', () => {
+  const sr = 22050;
+  const dur = 1.0;
+  const n = Math.floor(sr * dur);
+  function makeSine(freq) {
+    const buf = new Float32Array(n);
+    for (let i = 0; i < n; i++) buf[i] = Math.sin(2 * Math.PI * freq * i / sr);
+    return buf;
+  }
+  function meanMid(arr) {
+    let s = 0, c = 0;
+    for (let i = Math.floor(arr.length * 0.3); i < arr.length; i++) { s += arr[i]; c++; }
+    return s / Math.max(1, c);
+  }
+  // Mixed signal where bass is active in first third, mid in second third, treble in last third
+  const mix = new Float32Array(n * 3);
+  const sBass = makeSine(60), sMid = makeSine(700), sTreble = makeSine(5000);
+  mix.set(sBass, 0);
+  mix.set(sMid, n);
+  mix.set(sTreble, n * 2);
+
+  const bands = C.extractAudioBands(mix, sr, { fps: 50 });
+  assert.equal(bands.fps, 50);
+  assert.ok(bands.frames >= 145);
+
+  const fBass = bands.bass.slice(15, 45);
+  const fMidInBass = bands.mid.slice(15, 45);
+  const fTrebInBass = bands.treble.slice(15, 45);
+  assert.ok(meanMid(fBass) > meanMid(fMidInBass) * 1.5, '60 Hz drives bass more than mid');
+  assert.ok(meanMid(fBass) > meanMid(fTrebInBass) * 3.0, '60 Hz drives bass much more than treble');
+
+  const fMid = bands.mid.slice(65, 95);
+  const fBassInMid = bands.bass.slice(65, 95);
+  assert.ok(meanMid(fMid) > meanMid(fBassInMid) * 1.5, '700 Hz drives mid more than bass');
+
+  const fTreb = bands.treble.slice(115, 145);
+  const fBassInTreb = bands.bass.slice(115, 145);
+  assert.ok(meanMid(fTreb) > meanMid(fBassInTreb) * 4.0, '5000 Hz drives treble much more than bass');
+});
+
+test('particles: extractAudioBands handles silence and empty input safely', () => {
+  const empty = C.extractAudioBands(new Float32Array(0), 22050);
+  assert.equal(empty.frames, 0);
+  assert.equal(empty.bass.length, 0);
+
+  const silence = C.extractAudioBands(new Float32Array(22050), 22050, { fps: 50 });
+  assert.equal(silence.frames, 50);
+  assert.ok(silence.bass.every((v) => v === 0));
+  assert.ok(silence.mid.every((v) => v === 0));
+  assert.ok(silence.treble.every((v) => v === 0));
+});
+
+test('particles: sampleAudioFeatures uses #49 beat grid, respects syncOffsetMs, and provides safe fallbacks', () => {
+  const grid = C.buildBeatGrid({ bpm: 120, offset: 0.0, duration: 60, confidence: 5 });
+  const track = {
+    fps: 10,
+    duration: 1,
+    frames: 10,
+    bass: new Float32Array([0.1, 0.2, 0.4, 0.8, 0.6, 0.3, 0.2, 0.1, 0.5, 0.9]),
+    mid: new Float32Array(10).fill(0.5),
+    treble: new Float32Array(10).fill(0.25),
+    onset: new Float32Array([0, 0, 0.7, 0.9, 0.2, 0, 0, 0, 0.6, 0.8])
+  };
+
+  // Exactly on beat (t = 0.5s for 120 BPM): beatPulse ≈ 1.0
+  const onBeat = C.sampleAudioFeatures({ track, grid, now: 0.5, offsetMs: 0, playing: true });
+  assert.equal(onBeat.ambient, false);
+  assert.ok(onBeat.beatPulse > 0.95, 'beatPulse peaks on beat');
+  assert.ok(Math.abs(onBeat.mid - 0.5) < 1e-5);
+
+  // Between beats (t = 0.8s, 300ms after 0.5s beat): decayed
+  const offBeat = C.sampleAudioFeatures({ track, grid, now: 0.8, offsetMs: 0, playing: true });
+  assert.ok(offBeat.beatPulse < 0.15, 'beatPulse decays between beats');
+
+  // With +100ms speaker lag offset: now = 0.6s corresponds to heard t = 0.5s (on beat)
+  const shifted = C.sampleAudioFeatures({ track, grid, now: 0.6, offsetMs: 100, playing: true });
+  assert.ok(shifted.beatPulse > 0.95, 'syncOffsetMs shifts heard beat time');
+
+  // Without usable grid: falls back to track.onset
+  const noGrid = C.sampleAudioFeatures({ track, grid: null, now: 0.3, playing: true });
+  assert.ok(Math.abs(noGrid.beatPulse - 0.9) < 0.05);
+
+  // Paused or no track: safe zero/ambient fallback
+  const paused = C.sampleAudioFeatures({ track, grid, now: 0.5, playing: false });
+  assert.equal(paused.ambient, true);
+  assert.equal(paused.bass, 0);
+  assert.equal(paused.beatPulse, 0);
+
+  const noMusic = C.sampleAudioFeatures({ track: null, grid: null, now: 1.0, playing: true });
+  assert.equal(noMusic.ambient, true);
+  assert.equal(noMusic.bass, 0);
+});
+
+test('particles: quality tier stepping and auto-FPS downgrade guard', () => {
+  assert.equal(C.stepParticleQuality('high', -1), 'medium');
+  assert.equal(C.stepParticleQuality('medium', -1), 'low');
+  assert.equal(C.stepParticleQuality('low', -1), 'low');
+  assert.equal(C.stepParticleQuality('low', 1), 'medium');
+  assert.equal(C.stepParticleQuality('high', 1), 'high');
+
+  const guard = C.createFpsGuard({ initialTier: 'high', auto: true, thresholdMs: 20, windowMs: 2000 });
+  // Fast frames (~14 ms) over 2.5 s should NOT downgrade
+  let t = 0;
+  for (let i = 0; i < 180; i++) {
+    t += 14;
+    const r = guard.recordFrame(14, t);
+    assert.equal(r.downgraded, false);
+  }
+  assert.equal(guard.getState().tier, 'high');
+
+  // Slow frames (28 ms) over 2.1 s SHOULD downgrade high -> medium
+  let downgradedToMed = false;
+  for (let i = 0; i < 90; i++) {
+    t += 28;
+    const r = guard.recordFrame(28, t);
+    if (r.downgraded) downgradedToMed = true;
+  }
+  assert.equal(downgradedToMed, true);
+  assert.equal(guard.getState().tier, 'medium');
+
+  // Continued slow frames (30 ms) over another 2.1 s SHOULD downgrade medium -> low
+  let downgradedToLow = false;
+  for (let i = 0; i < 80; i++) {
+    t += 30;
+    const r = guard.recordFrame(30, t);
+    if (r.downgraded) downgradedToLow = true;
+  }
+  assert.equal(downgradedToLow, true);
+  assert.equal(guard.getState().tier, 'low');
+
+  // Manual override disables auto-downgrade
+  guard.setTier('high', true);
+  assert.equal(guard.getState().auto, false);
+  for (let i = 0; i < 90; i++) {
+    t += 35;
+    const r = guard.recordFrame(35, t);
+    assert.equal(r.downgraded, false);
+  }
+  assert.equal(guard.getState().tier, 'high');
+});
+
+test('particles: computeMorphProgress, planBeatMorphStart, and clampParticleOrbit', () => {
+  const start = C.computeMorphProgress({ elapsedMs: 0, durationMs: 600, beatAligned: true, beatPeakFrac: 0.4 });
+  assert.equal(start.mix, 0);
+  assert.equal(start.scatter, 0);
+
+  const end = C.computeMorphProgress({ elapsedMs: 600, durationMs: 600, beatAligned: true, beatPeakFrac: 0.4 });
+  assert.equal(end.mix, 1);
+  assert.equal(end.scatter, 0);
+
+  // Peak scatter lands near beatPeakFrac (0.4 * 600 = 240 ms)
+  const atPeak = C.computeMorphProgress({ elapsedMs: 240, durationMs: 600, beatAligned: true, beatPeakFrac: 0.4 });
+  const offPeak = C.computeMorphProgress({ elapsedMs: 480, durationMs: 600, beatAligned: true, beatPeakFrac: 0.4 });
+  assert.ok(atPeak.scatter > 0.9, 'scatter peaks at beatPeakFrac');
+  assert.ok(atPeak.scatter > offPeak.scatter * 2, 'beat-aligned scatter concentrates around beat');
+
+  // Unaligned fallback peaks smoothly at 0.5
+  const mid = C.computeMorphProgress({ elapsedMs: 300, durationMs: 600, beatAligned: false });
+  assert.ok(Math.abs(mid.scatter - 1) < 1e-6);
+
+  // planBeatMorphStart aligns beatPeakFrac to upcoming beat within transition window
+  const grid = C.buildBeatGrid({ bpm: 120, offset: 0, duration: 60, confidence: 5 });
+  const plan = C.planBeatMorphStart({ nowSec: 1.25, offsetMs: 0, grid, durationMs: 600 });
+  assert.equal(plan.beatAligned, true);
+  // Next beat is at 1.5s -> 250ms away -> 250/600 ≈ 0.4167
+  assert.ok(Math.abs(plan.beatPeakFrac - 250 / 600) < 0.02);
+
+  // Orbit clamp
+  const clamped = C.clampParticleOrbit({ yawDeg: 90, pitchDeg: -80, zoom: 10 });
+  assert.equal(clamped.yawDeg, C.PARTICLE_ORBIT_LIMITS.maxYawDeg);
+  assert.equal(clamped.pitchDeg, -C.PARTICLE_ORBIT_LIMITS.maxPitchDeg);
+  assert.equal(clamped.zoom, C.PARTICLE_ORBIT_LIMITS.maxZoom);
+});
+
+test('particles: SlideShowPro.html wires mode off by default, avoids live AnalyserNode, and handles fallbacks', () => {
+  const html = fs.readFileSync(new URL('./SlideShowPro.html', import.meta.url), 'utf8');
+  assert.match(html, /<canvas id="particleCanvas"/);
+  assert.match(html, /id="bparticles"[^>]*aria-pressed="false"/);
+  assert.match(html, /var enabled = false;/);
+  assert.doesNotMatch(html, /createMediaElementSource/);
+  assert.match(html, /webglcontextlost/);
+  assert.match(html, /C\.flatDepthMap/);
+  assert.match(html, /window\.sspParticlesHook\('slide'/);
+});
+
+test('particles: stage keep lists keep particleCanvas, particleHud, particleDebug (QA #67 blocker)', () => {
+  const html = fs.readFileSync(new URL('./SlideShowPro.html', import.meta.url), 'utf8');
+  const ids = ['particleCanvas', 'particleHud', 'particleDebug'];
+
+  // STAGE_KEEP_IDS used by clearStageSlides() on every normal open / build()
+  const keepMatch = html.match(/const STAGE_KEEP_IDS = new Set\(\[([^\]]*)\]\);/);
+  assert.ok(keepMatch, 'STAGE_KEEP_IDS present');
+  const keepIds = keepMatch[1].split(',').map(s => s.trim().replace(/^'|'$/g, '')).filter(Boolean);
+  for (const id of ids) assert.ok(keepIds.includes(id), 'STAGE_KEEP_IDS keeps ' + id);
+  for (const id of ['fnov', 'watchbadge', 'maxcomp', 'maxcomp2', 'cropbar', 'cropbox', 'cropnotice']) {
+    assert.ok(keepIds.includes(id), 'STAGE_KEEP_IDS still keeps ' + id);
+  }
+  assert.match(html, /\[\.\.\.stage\.children\]\.forEach\(c => \{ if \(!STAGE_KEEP_IDS\.has\(c\.id\)\) c\.remove\(\); \}\);/);
+
+  // "Load new files" (bru) handler #stage keep list
+  const bruStart = html.indexOf("g('bru').onclick = function()");
+  assert.ok(bruStart > 0, 'bru handler present');
+  const bruBody = html.slice(bruStart, html.indexOf('\n};', bruStart));
+  const bruClear = bruBody.split('\n').find(l => l.includes('[...stage.children]'));
+  assert.ok(bruClear, 'bru clears #stage children');
+  for (const id of ids) assert.ok(bruClear.includes("c.id !== '" + id + "'"), 'bru keep list keeps ' + id);
+  assert.match(bruBody, /resetForNewFiles\(\)/, 'bru turns Particle Mode off');
+
+  // No other #stage child-clearing path strips the particle elements
+  const stageClears = html.split('\n').filter(l => /stage\.children/.test(l) && /\.remove\(\)/.test(l));
+  assert.equal(stageClears.length, 2, 'exactly two #stage child-clearing paths');
+
+  // Particle elements are declared inside #stage
+  const stageOpen = html.indexOf('<div id="stage"');
+  assert.ok(stageOpen > 0);
+  for (const id of ids) assert.ok(html.indexOf('id="' + id + '"') > stageOpen, id + ' declared after #stage opens');
+});
+
+test('particles: 3D-mode keys are consumed in capture phase; detached canvas guard; energyTracks bounded', () => {
+  const html = fs.readFileSync(new URL('./SlideShowPro.html', import.meta.url), 'utf8');
+  assert.match(html, /e\.stopImmediatePropagation\(\);\s*\}\s*\}, true\);/, 'particle keydown uses capture + stopImmediatePropagation');
+  assert.match(html, /function canvasDetached\(\) \{\s*return !canvas \|\| !canvas\.isConnected;/);
+  assert.match(html, /ENERGY_TRACKS_MAX = 24/);
+  assert.doesNotMatch(html, /energyTracks\[(p|path)\] = C\.extractAudioBands/, 'all energy writes go through the bounded helper');
+  assert.match(html, /window\.sspMusicClearEnergyTracks/);
+});

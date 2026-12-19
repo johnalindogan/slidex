@@ -2861,6 +2861,520 @@
     return out;
   }
 
+
+  /* =========================================================================
+     Phase 2 (PR A): 3D music-reactive particles — pure helpers
+     - Instant 0-MB heuristic depth map + bounded LRU cache
+     - Offline bass / mid / treble band extraction + #49 beat grid sampling
+     - Quality tiers + auto-FPS downgrade guard
+     - Beat-timed slide-to-slide morph curves & orbit clamping
+     ========================================================================= */
+
+  var PARTICLE_DEPTH_DEFAULT_MAX_DIM = 256;
+  var PARTICLE_AUDIO_FPS = 50;
+  var PARTICLE_QUALITY_ORDER = ['low', 'medium', 'high'];
+  var PARTICLE_QUALITY_TIERS = {
+    low:    { id: 'low',    label: 'Low (~60k)',    cols: 320, rows: 180, points: 320 * 180, maxDpr: 1.5 },
+    medium: { id: 'medium', label: 'Medium (~130k)', cols: 480, rows: 270, points: 480 * 270, maxDpr: 1.75 },
+    high:   { id: 'high',   label: 'High (~250k)',  cols: 640, rows: 360, points: 640 * 360, maxDpr: 2.0 }
+  };
+  var PARTICLE_ORBIT_LIMITS = {
+    maxYawDeg: 35,
+    maxPitchDeg: 25,
+    minZoom: 0.55,
+    maxZoom: 2.2
+  };
+
+  function clamp01(v) {
+    return v < 0 ? 0 : (v > 1 ? 1 : v);
+  }
+
+  function boxBlur2D(src, width, height, radius) {
+    var n = width * height;
+    var tmp = new Float32Array(n);
+    var dst = new Float32Array(n);
+    var r = Math.max(1, radius | 0);
+    var x, y, k, sum, cnt, idx;
+    // Horizontal pass
+    for (y = 0; y < height; y++) {
+      var row = y * width;
+      for (x = 0; x < width; x++) {
+        sum = 0; cnt = 0;
+        var x0 = x - r < 0 ? 0 : x - r;
+        var x1 = x + r >= width ? width - 1 : x + r;
+        for (k = x0; k <= x1; k++) { sum += src[row + k]; cnt++; }
+        tmp[row + x] = sum / cnt;
+      }
+    }
+    // Vertical pass
+    for (x = 0; x < width; x++) {
+      for (y = 0; y < height; y++) {
+        sum = 0; cnt = 0;
+        var y0 = y - r < 0 ? 0 : y - r;
+        var y1 = y + r >= height ? height - 1 : y + r;
+        for (k = y0; k <= y1; k++) { sum += tmp[k * width + x]; cnt++; }
+        idx = y * width + x;
+        dst[idx] = sum / cnt;
+      }
+    }
+    return dst;
+  }
+
+  /** Instant 0-MB heuristic pseudo-depth from RGBA pixels.
+      Combines luminance, blurred luminance, Sobel gradient edges, and a
+      centre/lower-frame prior. Always returns finite values normalized to [0, 1]. */
+  function computeHeuristicDepth(rgba, width, height, opts) {
+    var w = Math.floor(Number(width) || 0);
+    var h = Math.floor(Number(height) || 0);
+    if (w <= 0 || h <= 0 || !rgba || rgba.length < w * h * 4) {
+      return { width: 0, height: 0, data: new Float32Array(0), source: 'empty' };
+    }
+    var n = w * h;
+    if (n === 1) {
+      var single = new Float32Array(1);
+      single[0] = 0.5;
+      return { width: 1, height: 1, data: single, source: 'heuristic' };
+    }
+    var o = opts || {};
+    var wLuma = Number.isFinite(o.lumaWeight) ? o.lumaWeight : 0.30;
+    var wBlur = Number.isFinite(o.blurWeight) ? o.blurWeight : 0.25;
+    var wEdge = Number.isFinite(o.edgeWeight) ? o.edgeWeight : 0.20;
+    var wPrior = Number.isFinite(o.priorWeight) ? o.priorWeight : 0.25;
+
+    var luma = new Float32Array(n);
+    var i, x, y;
+    for (i = 0; i < n; i++) {
+      var p = i * 4;
+      luma[i] = (0.299 * rgba[p] + 0.587 * rgba[p + 1] + 0.114 * rgba[p + 2]) / 255;
+    }
+
+    var blurRadius = Math.max(1, Math.min(4, Math.round(Math.min(w, h) / 64)));
+    var lumaBlur = boxBlur2D(luma, w, h, blurRadius);
+
+    // Sobel gradient magnitude (clamped border sampling)
+    var edge = new Float32Array(n);
+    var maxEdge = 0;
+    for (y = 0; y < h; y++) {
+      var ym = y > 0 ? y - 1 : 0;
+      var yp = y + 1 < h ? y + 1 : h - 1;
+      for (x = 0; x < w; x++) {
+        var xm = x > 0 ? x - 1 : 0;
+        var xp = x + 1 < w ? x + 1 : w - 1;
+        var tl = luma[ym * w + xm], tc = luma[ym * w + x], tr = luma[ym * w + xp];
+        var ml = luma[y * w + xm],                         mr = luma[y * w + xp];
+        var bl = luma[yp * w + xm], bc = luma[yp * w + x], br = luma[yp * w + xp];
+        var gx = -tl + tr - 2 * ml + 2 * mr - bl + br;
+        var gy = -tl - 2 * tc - tr + bl + 2 * bc + br;
+        var mag = Math.sqrt(gx * gx + gy * gy);
+        edge[y * w + x] = mag;
+        if (mag > maxEdge) maxEdge = mag;
+      }
+    }
+    var invEdge = maxEdge > 1e-6 ? 1 / maxEdge : 0;
+
+    // Combine luminance + blurred luminance + normalized Sobel edge + centre/lower-frame prior
+    var raw = new Float32Array(n);
+    var denomX = w > 1 ? w - 1 : 1;
+    var denomY = h > 1 ? h - 1 : 1;
+    for (y = 0; y < h; y++) {
+      var ny = h > 1 ? (y / denomY - 0.58) : 0;
+      for (x = 0; x < w; x++) {
+        var nx = w > 1 ? (x / denomX - 0.5) : 0;
+        var prior = Math.exp(-(nx * nx * 2.2 + ny * ny * 2.0));
+        var idx = y * w + x;
+        raw[idx] = wLuma * luma[idx] + wBlur * lumaBlur[idx] + wEdge * (edge[idx] * invEdge) + wPrior * prior;
+      }
+    }
+
+    var smooth = boxBlur2D(raw, w, h, 1);
+
+    // Normalize to [0, 1]
+    var minV = Infinity, maxV = -Infinity;
+    for (i = 0; i < n; i++) {
+      var v = smooth[i];
+      if (v < minV) minV = v;
+      if (v > maxV) maxV = v;
+    }
+    var span = maxV - minV;
+    var out = new Float32Array(n);
+    if (span < 1e-6) {
+      for (i = 0; i < n; i++) out[i] = 0.5;
+    } else {
+      for (i = 0; i < n; i++) out[i] = clamp01((smooth[i] - minV) / span);
+    }
+    return { width: w, height: h, data: out, source: 'heuristic' };
+  }
+
+  /** Flat depth fallback (e.g. cross-origin/tainted image where getImageData fails). */
+  function flatDepthMap(width, height, value) {
+    var w = Math.max(1, Math.floor(Number(width) || 1));
+    var h = Math.max(1, Math.floor(Number(height) || 1));
+    var v = clamp01(Number.isFinite(value) ? value : 0.5);
+    var data = new Float32Array(w * h);
+    for (var i = 0; i < data.length; i++) data[i] = v;
+    return { width: w, height: h, data: data, source: 'flat' };
+  }
+
+  /** Deterministic cache key for a slide's depth map. */
+  function depthCacheKey(slide) {
+    if (!slide) return '';
+    if (typeof slide === 'string') return 's:' + slide;
+    var id = slide.id != null ? String(slide.id) : (slide.path || slide.name || slide.url || '');
+    var size = slide.size != null ? String(slide.size) : (slide.file && slide.file.size != null ? String(slide.file.size) : '');
+    var mtime = slide.lastModified != null ? String(slide.lastModified)
+      : (slide.mtime != null ? String(slide.mtime)
+        : (slide.file && slide.file.lastModified != null ? String(slide.file.lastModified) : ''));
+    var dim = (slide.width && slide.height) ? (slide.width + 'x' + slide.height) : '';
+    return [id, size, mtime, dim].join('|');
+  }
+
+  /** Bounded LRU cache for computed depth maps. */
+  function createDepthCache(maxEntries) {
+    var cap = Math.max(1, Math.floor(Number(maxEntries) || 16));
+    var map = new Map();
+    return {
+      get: function (key) {
+        if (!key || !map.has(key)) return null;
+        var val = map.get(key);
+        map.delete(key);
+        map.set(key, val);
+        return val;
+      },
+      set: function (key, val) {
+        if (!key) return;
+        if (map.has(key)) map.delete(key);
+        map.set(key, val);
+        while (map.size > cap) {
+          var oldest = map.keys().next().value;
+          map.delete(oldest);
+        }
+      },
+      has: function (key) { return !!(key && map.has(key)); },
+      delete: function (key) { return !!(key && map.delete(key)); },
+      clear: function () { map.clear(); },
+      size: function () { return map.size; },
+      capacity: cap
+    };
+  }
+
+  /** Offline audio band extraction (bass ~20-150 Hz, mid ~150-2000 Hz, treble ~2000 Hz+)
+      plus local bass-onset pulse fallback when no #49 beat grid is usable.
+      Runs on mono Float32Array samples without touching live #musicAudio. */
+  function extractAudioBands(samples, sampleRate, opts) {
+    var o = opts || {};
+    var fps = Math.max(10, Math.min(120, Math.floor(Number(o.fps) || PARTICLE_AUDIO_FPS)));
+    var sr = Number(sampleRate) || 0;
+    if (!samples || !samples.length || sr <= 0) {
+      return {
+        fps: fps,
+        duration: 0,
+        frames: 0,
+        bass: new Float32Array(0),
+        mid: new Float32Array(0),
+        treble: new Float32Array(0),
+        onset: new Float32Array(0)
+      };
+    }
+
+    var n = samples.length;
+    var hop = Math.max(1, Math.round(sr / fps));
+    var frames = Math.max(1, Math.ceil(n / hop));
+    var rawBass = new Float32Array(frames);
+    var rawMid = new Float32Array(frames);
+    var rawTreble = new Float32Array(frames);
+
+    // Independent 2-pole RC lowpass (150 Hz), bandpass (150-2000 Hz), and highpass (2000 Hz)
+    var dt = 1 / sr;
+    var rc150 = 1 / (2 * Math.PI * 150);
+    var aLp150 = dt / (rc150 + dt);
+    var aHp150 = rc150 / (rc150 + dt);
+    var rc2000 = 1 / (2 * Math.PI * 2000);
+    var aLp2000 = dt / (rc2000 + dt);
+    var aHp2000 = rc2000 / (rc2000 + dt);
+
+    var lp150a = 0, lp150b = 0;
+    var hp150a = 0, hp150aPrevX = 0, hp150b = 0, hp150bPrevX = 0;
+    var midLpA = 0, midLpB = 0;
+    var hp2000a = 0, hp2000aPrevX = 0, hp2000b = 0, hp2000bPrevX = 0;
+
+    for (var f = 0; f < frames; f++) {
+      var start = f * hop;
+      var end = start + hop;
+      if (end > n) end = n;
+      var count = end - start;
+      if (count <= 0) break;
+      var sb = 0, sm = 0, st = 0;
+      for (var i = start; i < end; i++) {
+        var x = samples[i];
+        // Bass: 2-pole LP at 150 Hz
+        lp150a += aLp150 * (x - lp150a);
+        lp150b += aLp150 * (lp150a - lp150b);
+        // Mid: 2-pole HP at 150 Hz -> 2-pole LP at 2000 Hz
+        hp150a = aHp150 * (hp150a + x - hp150aPrevX);
+        hp150aPrevX = x;
+        hp150b = aHp150 * (hp150b + hp150a - hp150bPrevX);
+        hp150bPrevX = hp150a;
+        midLpA += aLp2000 * (hp150b - midLpA);
+        midLpB += aLp2000 * (midLpA - midLpB);
+        // Treble: 2-pole HP at 2000 Hz
+        hp2000a = aHp2000 * (hp2000a + x - hp2000aPrevX);
+        hp2000aPrevX = x;
+        hp2000b = aHp2000 * (hp2000b + hp2000a - hp2000bPrevX);
+        hp2000bPrevX = hp2000a;
+
+        sb += lp150b * lp150b;
+        sm += midLpB * midLpB;
+        st += hp2000b * hp2000b;
+      }
+      rawBass[f] = Math.sqrt(sb / count);
+      rawMid[f] = Math.sqrt(sm / count);
+      rawTreble[f] = Math.sqrt(st / count);
+    }
+
+    function normalizeAndSmooth(arr, attack, release) {
+      var peak = 0;
+      for (var i = 0; i < arr.length; i++) {
+        if (arr[i] > peak) peak = arr[i];
+      }
+      var out = new Float32Array(arr.length);
+      if (peak < 1e-5) return out;
+      // Use 95th percentile (approximated via sorted copy) to avoid single-spike crushing
+      var sorted = Array.prototype.slice.call(arr).sort(function (a, b) { return a - b; });
+      var ref = sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))];
+      var denom = Math.max(ref, peak * 0.5, 1e-4);
+      var env = 0;
+      for (var j = 0; j < arr.length; j++) {
+        var v = clamp01(arr[j] / denom);
+        env += (v > env ? attack : release) * (v - env);
+        out[j] = clamp01(env);
+      }
+      return out;
+    }
+
+    var bass = normalizeAndSmooth(rawBass, 0.50, 0.14);
+    var mid = normalizeAndSmooth(rawMid, 0.45, 0.15);
+    var treble = normalizeAndSmooth(rawTreble, 0.55, 0.18);
+
+    // Local bass-onset envelope for fallback when no #49 beat grid exists
+    var onset = new Float32Array(frames);
+    var onsetEnv = 0;
+    for (var k = 0; k < frames; k++) {
+      var prev = k > 0 ? bass[k - 1] : 0;
+      var rise = Math.max(0, (bass[k] - prev) * 3.5);
+      onsetEnv = Math.max(rise, onsetEnv * 0.80);
+      onset[k] = clamp01(onsetEnv);
+    }
+
+    return {
+      fps: fps,
+      duration: n / sr,
+      frames: frames,
+      bass: bass,
+      mid: mid,
+      treble: treble,
+      onset: onset
+    };
+  }
+
+  /** Time-lookup helper returning { bass, mid, treble, beatPulse, ambient } at playback time now (sec).
+      Uses #49 beat grid when usable; otherwise falls back to offline bass onsets.
+      Safe zero/ambient fallback when paused or no music is loaded. */
+  function sampleAudioFeatures(opts) {
+    var o = opts || {};
+    var track = o.track || null;
+    var grid = o.grid || null;
+    var playing = o.playing !== false;
+    var nowSec = Number(o.now) || 0;
+    var offsetMs = Number(o.offsetMs) || 0;
+    var t = nowSec - offsetMs / 1000;
+
+    if (!playing || (!track && !beatGridUsable(grid))) {
+      return { bass: 0, mid: 0, treble: 0, beatPulse: 0, ambient: true };
+    }
+
+    var bass = 0, mid = 0, treble = 0, fallbackOnset = 0;
+    var hasTrack = !!(track && track.frames > 0 && track.fps > 0);
+    if (hasTrack) {
+      var pos = t * track.fps;
+      if (pos < 0) pos = 0;
+      var maxIdx = track.frames - 1;
+      if (pos >= maxIdx) {
+        bass = track.bass[maxIdx];
+        mid = track.mid[maxIdx];
+        treble = track.treble[maxIdx];
+        fallbackOnset = track.onset ? track.onset[maxIdx] : 0;
+      } else {
+        var i0 = Math.floor(pos);
+        var i1 = i0 + 1;
+        var frac = pos - i0;
+        bass = track.bass[i0] + (track.bass[i1] - track.bass[i0]) * frac;
+        mid = track.mid[i0] + (track.mid[i1] - track.mid[i0]) * frac;
+        treble = track.treble[i0] + (track.treble[i1] - track.treble[i0]) * frac;
+        if (track.onset) {
+          fallbackOnset = track.onset[i0] + (track.onset[i1] - track.onset[i0]) * frac;
+        }
+      }
+    }
+
+    var beatPulse = fallbackOnset;
+    if (beatGridUsable(grid) && grid.period > 0) {
+      var k = Math.floor((t - grid.offset) / grid.period);
+      var lastBeat = grid.offset + k * grid.period;
+      var dt = t - lastBeat;
+      if (dt >= 0 && dt < grid.period) {
+        beatPulse = Math.exp(-dt / 0.11);
+      } else {
+        beatPulse = 0;
+      }
+    }
+
+    return {
+      bass: clamp01(bass),
+      mid: clamp01(mid),
+      treble: clamp01(treble),
+      beatPulse: clamp01(beatPulse),
+      ambient: !hasTrack && !beatGridUsable(grid)
+    };
+  }
+
+  /** Step quality tier by delta (-1 or +1), clamped to ['low', 'medium', 'high']. */
+  function stepParticleQuality(tier, delta) {
+    var idx = PARTICLE_QUALITY_ORDER.indexOf(tier);
+    if (idx < 0) idx = 1; // default medium
+    var next = Math.max(0, Math.min(PARTICLE_QUALITY_ORDER.length - 1, idx + (delta | 0)));
+    return PARTICLE_QUALITY_ORDER[next];
+  }
+
+  /** Auto-FPS downgrade guard: drops quality tier when median frame time exceeds
+      thresholdMs (default 20 ms) over windowMs (default 2000 ms). */
+  function createFpsGuard(opts) {
+    var o = opts || {};
+    var tier = PARTICLE_QUALITY_TIERS[o.initialTier] ? o.initialTier : 'medium';
+    var auto = o.auto !== false;
+    var thresholdMs = Number.isFinite(o.thresholdMs) && o.thresholdMs > 0 ? o.thresholdMs : 20;
+    var windowMs = Number.isFinite(o.windowMs) && o.windowMs > 0 ? o.windowMs : 2000;
+    var samples = [];
+    var windowStart = null;
+    var lastMedianMs = 16.67;
+
+    function computeMedian(arr) {
+      if (!arr.length) return 16.67;
+      var s = arr.slice().sort(function (a, b) { return a - b; });
+      var m = Math.floor(s.length / 2);
+      return (s.length % 2 === 1) ? s[m] : (s[m - 1] + s[m]) * 0.5;
+    }
+
+    return {
+      recordFrame: function (dtMs, nowMs) {
+        var dt = Number(dtMs);
+        var now = Number(nowMs);
+        if (!Number.isFinite(dt) || dt <= 0 || dt > 1000) {
+          return { tier: tier, downgraded: false, medianMs: lastMedianMs, fps: lastMedianMs > 0 ? 1000 / lastMedianMs : 60 };
+        }
+        if (windowStart === null) windowStart = Number.isFinite(now) ? now : 0;
+        samples.push(dt);
+        if (samples.length > 240) samples.shift();
+        lastMedianMs = computeMedian(samples);
+        var elapsed = Number.isFinite(now) ? (now - windowStart) : (samples.length * lastMedianMs);
+        var downgraded = false;
+        if (auto && elapsed >= windowMs && samples.length >= 10) {
+          if (lastMedianMs > thresholdMs && tier !== 'low') {
+            tier = stepParticleQuality(tier, -1);
+            downgraded = true;
+          }
+          samples = [];
+          windowStart = Number.isFinite(now) ? now : 0;
+        }
+        return {
+          tier: tier,
+          downgraded: downgraded,
+          medianMs: lastMedianMs,
+          fps: lastMedianMs > 0 ? 1000 / lastMedianMs : 60
+        };
+      },
+      setTier: function (nextTier, manual) {
+        if (PARTICLE_QUALITY_TIERS[nextTier]) tier = nextTier;
+        if (manual === true) auto = false;
+        else if (manual === false) auto = true;
+        samples = [];
+        windowStart = null;
+      },
+      setAuto: function (isAuto) {
+        auto = !!isAuto;
+        samples = [];
+        windowStart = null;
+      },
+      getState: function () {
+        return {
+          tier: tier,
+          auto: auto,
+          medianMs: lastMedianMs,
+          fps: lastMedianMs > 0 ? 1000 / lastMedianMs : 60
+        };
+      }
+    };
+  }
+
+  /** Slide-to-slide morph curve: smooth interpolation endpoints (0 -> 1) and
+      scatter envelope (0 at endpoints, peak at beatPeakFrac when beat-aligned). */
+  function computeMorphProgress(opts) {
+    var o = opts || {};
+    var durationMs = Math.max(1, Number(o.durationMs) || 600);
+    var elapsedMs = Number(o.elapsedMs) || 0;
+    var u = clamp01(elapsedMs / durationMs);
+    var mix = u * u * (3 - 2 * u); // smoothstep
+    var beatAligned = !!o.beatAligned;
+    var peakFrac = Number.isFinite(o.beatPeakFrac) ? Math.max(0.15, Math.min(0.85, o.beatPeakFrac)) : 0.5;
+    var scatter;
+    if (u <= 0 || u >= 1) {
+      scatter = 0;
+    } else if (beatAligned) {
+      var d = (u - peakFrac) / 0.18;
+      var taper = Math.sin(Math.PI * u);
+      scatter = clamp01(Math.exp(-d * d) * Math.min(1, taper * 2.5));
+    } else {
+      scatter = Math.sin(Math.PI * u);
+    }
+    return { raw: u, mix: mix, scatter: scatter };
+  }
+
+  /** Plan morph timing relative to the #49 beat grid so peak scatter lands on the beat. */
+  function planBeatMorphStart(opts) {
+    var o = opts || {};
+    var durationMs = Math.max(150, Math.min(2000, Number(o.durationMs) || 600));
+    var grid = o.grid || null;
+    var nowSec = Number(o.nowSec) || 0;
+    var offsetMs = Number(o.offsetMs) || 0;
+    if (!beatGridUsable(grid) || !(grid.period > 0)) {
+      return { beatAligned: false, beatPeakFrac: 0.5, durationMs: durationMs };
+    }
+    var t = nowSec - offsetMs / 1000;
+    var k = Math.ceil((t - grid.offset) / grid.period);
+    var nextBeat = grid.offset + k * grid.period;
+    var msToBeat = (nextBeat - t) * 1000;
+    if (msToBeat >= 40 && msToBeat <= durationMs * 0.85) {
+      return {
+        beatAligned: true,
+        beatPeakFrac: Math.max(0.15, Math.min(0.85, msToBeat / durationMs)),
+        durationMs: durationMs
+      };
+    }
+    return { beatAligned: true, beatPeakFrac: 0.5, durationMs: durationMs };
+  }
+
+  /** Clamp orbit yaw/pitch/zoom within comfortable viewing bounds. */
+  function clampParticleOrbit(orbit) {
+    var o = orbit || {};
+    var yaw = Number(o.yawDeg) || 0;
+    var pitch = Number(o.pitchDeg) || 0;
+    var zoom = Number.isFinite(o.zoom) ? o.zoom : 1;
+    return {
+      yawDeg: Math.max(-PARTICLE_ORBIT_LIMITS.maxYawDeg, Math.min(PARTICLE_ORBIT_LIMITS.maxYawDeg, yaw)),
+      pitchDeg: Math.max(-PARTICLE_ORBIT_LIMITS.maxPitchDeg, Math.min(PARTICLE_ORBIT_LIMITS.maxPitchDeg, pitch)),
+      zoom: Math.max(PARTICLE_ORBIT_LIMITS.minZoom, Math.min(PARTICLE_ORBIT_LIMITS.maxZoom, zoom))
+    };
+  }
+
   root.SlideXCore = {
     loadedIndexAfterRemove: loadedIndexAfterRemove,
     BEAT_ANALYZER_VERSION: BEAT_ANALYZER_VERSION,
@@ -3075,6 +3589,22 @@
     applyDeleteChoice: applyDeleteChoice,
     playlistItemMatches: playlistItemMatches,
     removePlaylistMatches: removePlaylistMatches,
-    applyPlaylistRemoval: applyPlaylistRemoval
+    applyPlaylistRemoval: applyPlaylistRemoval,
+    PARTICLE_DEPTH_DEFAULT_MAX_DIM: PARTICLE_DEPTH_DEFAULT_MAX_DIM,
+    PARTICLE_AUDIO_FPS: PARTICLE_AUDIO_FPS,
+    PARTICLE_QUALITY_ORDER: PARTICLE_QUALITY_ORDER,
+    PARTICLE_QUALITY_TIERS: PARTICLE_QUALITY_TIERS,
+    PARTICLE_ORBIT_LIMITS: PARTICLE_ORBIT_LIMITS,
+    computeHeuristicDepth: computeHeuristicDepth,
+    flatDepthMap: flatDepthMap,
+    depthCacheKey: depthCacheKey,
+    createDepthCache: createDepthCache,
+    extractAudioBands: extractAudioBands,
+    sampleAudioFeatures: sampleAudioFeatures,
+    stepParticleQuality: stepParticleQuality,
+    createFpsGuard: createFpsGuard,
+    computeMorphProgress: computeMorphProgress,
+    planBeatMorphStart: planBeatMorphStart,
+    clampParticleOrbit: clampParticleOrbit
   };
 })(typeof globalThis !== 'undefined' ? globalThis : this);
