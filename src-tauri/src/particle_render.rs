@@ -269,7 +269,8 @@ pub fn resolve_output_path_in(output_path: &str, cast_dir: &Path) -> Result<Reso
     })
 }
 
-/// Kept for callers/tests that validated params + path together. Returns the resolved path.
+/// Test helper: validates params + path together. Returns the resolved path.
+#[cfg(test)]
 pub fn validate_render_params(
     width: u32,
     height: u32,
@@ -655,6 +656,7 @@ impl ParticleRenderManager {
 
     /// Removes abandoned sessions idle for longer than `ttl`, killing any running
     /// ffmpeg child and dropping their temp dirs so slots are reclaimed.
+    #[cfg(test)]
     pub fn reap_stale_sessions(&self, ttl: Duration) -> Result<usize, String> {
         let mut guard = self
             .sessions
@@ -767,22 +769,32 @@ mod tests {
 
     #[test]
     fn validates_render_params() {
-        assert!(validate_render_params(1280, 720, 30, "/tmp/out.mp4").is_ok());
-        assert!(validate_render_params(1281, 720, 30, "/tmp/out.mp4").is_err());
-        assert!(validate_render_params(1280, 721, 30, "/tmp/out.mp4").is_err());
-        assert!(validate_render_params(100, 720, 30, "/tmp/out.mp4").is_err());
-        assert!(validate_render_params(1280, 720, 5, "/tmp/out.mp4").is_err());
-        assert!(validate_render_params(1280, 720, 30, "/tmp/out.webm").is_err());
-        assert!(validate_render_params(1280, 720, 30, "/tmp/bad\0.mp4").is_err());
+        // OS-portable absolute path in the existing temp dir ("/tmp/..." is not
+        // absolute on Windows and was rejected as a relative name).
+        let ok_out = std::env::temp_dir().join("slidex-test-out.mp4");
+        let ok_out_str = ok_out.to_str().expect("temp path is UTF-8");
+        assert!(Path::new(ok_out_str).is_absolute());
+        let webm_out = std::env::temp_dir().join("slidex-test-out.webm");
+        let webm_out_str = webm_out.to_str().expect("temp path is UTF-8");
+        let nul_out = std::env::temp_dir().join("slidex-test-bad\0.mp4");
+        let nul_out_str = nul_out.to_str().expect("temp path is UTF-8");
+        assert!(validate_render_params(1280, 720, 30, ok_out_str).is_ok());
+        assert!(validate_render_params(1281, 720, 30, ok_out_str).is_err());
+        assert!(validate_render_params(1280, 721, 30, ok_out_str).is_err());
+        assert!(validate_render_params(100, 720, 30, ok_out_str).is_err());
+        assert!(validate_render_params(1280, 720, 5, ok_out_str).is_err());
+        assert!(validate_render_params(1280, 720, 30, webm_out_str).is_err());
+        assert!(validate_render_params(1280, 720, 30, nul_out_str).is_err());
     }
 
     #[test]
     fn builds_cast_compatible_ffmpeg_args() {
+        let tmp = std::env::temp_dir();
         let args = build_ffmpeg_args(
-            Path::new("/tmp/f/frame_%06d.png"),
+            &tmp.join("f").join("frame_%06d.png"),
             30,
-            Some(Path::new("/tmp/song.mp3")),
-            Path::new("/tmp/out.mp4"),
+            Some(tmp.join("song.mp3").as_path()),
+            &tmp.join("out.mp4"),
         );
         let strs: Vec<String> = args
             .iter()
@@ -795,10 +807,10 @@ mod tests {
         assert!(strs.contains(&"-shortest".to_string()));
 
         let args_no_audio = build_ffmpeg_args(
-            Path::new("/tmp/f/frame_%06d.png"),
+            &tmp.join("f").join("frame_%06d.png"),
             24,
             None,
-            Path::new("/tmp/out.mp4"),
+            &tmp.join("out.mp4"),
         );
         let strs2: Vec<String> = args_no_audio
             .iter()
