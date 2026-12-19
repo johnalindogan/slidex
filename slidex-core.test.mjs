@@ -6877,9 +6877,177 @@ test('particles: stage keep lists keep particleCanvas, particleHud, particleDebu
 
 test('particles: 3D-mode keys are consumed in capture phase; detached canvas guard; energyTracks bounded', () => {
   const html = fs.readFileSync(new URL('./SlideShowPro.html', import.meta.url), 'utf8');
-  assert.match(html, /e\.stopImmediatePropagation\(\);\s*\}\s*\}, true\);/, 'particle keydown uses capture + stopImmediatePropagation');
+  assert.match(html, /e\.stopImmediatePropagation\(\);\s*\}, true\);/, 'particle keydown uses capture + stopImmediatePropagation');
   assert.match(html, /function canvasDetached\(\) \{\s*return !canvas \|\| !canvas\.isConnected;/);
   assert.match(html, /ENERGY_TRACKS_MAX = 24/);
   assert.doesNotMatch(html, /energyTracks\[(p|path)\] = C\.extractAudioBands/, 'all energy writes go through the bounded helper');
   assert.match(html, /window\.sspMusicClearEnergyTracks/);
+});
+
+/* ============================================================================
+   Phase 2 (PR B) unit tests
+   ============================================================================ */
+
+test('particles PR B: createEnergyTrackCache implements true LRU eviction', () => {
+  const cache = C.createEnergyTrackCache(3);
+  cache.set('a', { id: 'a' });
+  cache.set('b', { id: 'b' });
+  cache.set('c', { id: 'c' });
+  // Touch 'a' via get() so 'b' becomes least-recently-used
+  assert.deepEqual(cache.get('a'), { id: 'a' });
+  cache.set('d', { id: 'd' });
+  assert.equal(cache.size(), 3);
+  assert.equal(cache.has('b'), false, 'least-recently-used entry evicted');
+  assert.equal(cache.has('a'), true, 'recently read entry kept');
+  assert.deepEqual(cache.keys(), ['c', 'a', 'd']);
+  // Re-setting existing key refreshes recency without growing size
+  cache.set('c', { id: 'c2' });
+  assert.deepEqual(cache.keys(), ['a', 'd', 'c']);
+  cache.clear();
+  assert.equal(cache.size(), 0);
+});
+
+test('particles PR B: isQaModeEnabled gates setTestAudioOverride', () => {
+  assert.equal(C.isQaModeEnabled({}), false);
+  assert.equal(C.isQaModeEnabled({ qaGlobal: false, search: '' }), false);
+  assert.equal(C.isQaModeEnabled({ qaGlobal: false, search: '?qa=0' }), false);
+  assert.equal(C.isQaModeEnabled({ qaGlobal: true, search: '' }), true);
+  assert.equal(C.isQaModeEnabled({ qaGlobal: false, search: '?foo=bar&qa=1' }), true);
+  assert.equal(C.isQaModeEnabled({ qaGlobal: false, search: '?qa=true' }), true);
+});
+
+test('particles PR B: shouldInterceptParticleKey skips when shortcut editor is listening or open', () => {
+  const base = {
+    enabled: true,
+    detached: false,
+    targetTag: 'BODY',
+    isContentEditable: false,
+    ctrlKey: false,
+    metaKey: false,
+    altKey: false,
+    shortcutEditorListening: false,
+    shortcutEditorOpen: false
+  };
+  for (const k of ['r', 'R', '[', ']']) {
+    assert.equal(C.shouldInterceptParticleKey({ ...base, key: k }), true, 'intercepts ' + k);
+    assert.equal(C.shouldInterceptParticleKey({ ...base, key: k, shortcutEditorListening: true }), false, 'skips while listening for ' + k);
+    assert.equal(C.shouldInterceptParticleKey({ ...base, key: k, shortcutEditorOpen: true }), false, 'skips while shortcut editor open for ' + k);
+    assert.equal(C.shouldInterceptParticleKey({ ...base, key: k, enabled: false }), false, 'skips when 3D OFF');
+    assert.equal(C.shouldInterceptParticleKey({ ...base, key: k, targetTag: 'INPUT' }), false, 'skips in INPUT');
+  }
+  assert.equal(C.shouldInterceptParticleKey({ ...base, key: 'ArrowRight' }), false, 'never blocks slide navigation');
+  assert.equal(C.shouldInterceptParticleKey({ ...base, key: 'ArrowLeft' }), false, 'never blocks slide navigation');
+});
+
+test('particles PR B: depth model dims, preprocessing, and postprocessing', () => {
+  const d1 = C.computeDepthInputDims(1920, 1080, 252, 14);
+  assert.equal(d1.width % 14, 0);
+  assert.equal(d1.height % 14, 0);
+  assert.ok(d1.width <= 252 && d1.height <= 252);
+  assert.equal(d1.width, 252);
+  assert.equal(d1.height, 140);
+
+  const rgba = new Uint8ClampedArray([
+    255, 0, 0, 255,
+    0, 255, 0, 255,
+    0, 0, 255, 255,
+    128, 128, 128, 255
+  ]);
+  const nchw = C.preprocessDepthImage(rgba, 2, 2);
+  assert.equal(nchw.length, 12);
+  // Pixel 0 R=1.0 -> (1 - 0.485) / 0.229 ≈ 2.2489
+  assert.ok(Math.abs(nchw[0] - (1 - 0.485) / 0.229) < 1e-4);
+  // Pixel 1 G=1.0 -> channel 1 offset 4 + 1 = 5
+  assert.ok(Math.abs(nchw[5] - (1 - 0.456) / 0.224) < 1e-4);
+
+  const raw = new Float32Array([10, 20, 30, 40, 50, 60, 70, 80, 90, 100]);
+  const dm = C.postprocessDepthOutput(raw, 5, 2, { clipPercentile: 0 });
+  assert.equal(dm.source, 'ai-depth-v2-small');
+  assert.equal(dm.data.length, 10);
+  assert.ok(Math.abs(dm.data[0] - 0) < 1e-5);
+  assert.ok(Math.abs(dm.data[9] - 1) < 1e-5);
+
+  // Flat / NaN guard
+  const flat = C.postprocessDepthOutput(new Float32Array([NaN, NaN, NaN, NaN]), 2, 2);
+  assert.equal(flat.span, 0);
+  assert.ok(Array.from(flat.data).every(v => v === 0.5));
+});
+
+test('particles PR B: scripts/depth-model.pin.json passes manifest & SHA-256 validation', () => {
+  const pin = JSON.parse(fs.readFileSync(new URL('./scripts/depth-model.pin.json', import.meta.url), 'utf8'));
+  const res = C.validateDepthPinManifest(pin);
+  assert.equal(res.ok, true, 'manifest errors: ' + res.errors.join('; '));
+  assert.equal(pin.model.license, 'Apache-2.0');
+  assert.equal(pin.runtime.license, 'MIT');
+
+  const bad = C.validateDepthPinManifest({ model: { license: 'CC-BY-NC-4.0', url: 'http://bad', sha256: 'short', bytes: 0 }, runtime: {} });
+  assert.equal(bad.ok, false);
+  assert.ok(bad.errors.length >= 4);
+});
+
+test('particles PR B: deterministic offline MP4 render timeline math', () => {
+  const plan = C.computeParticleRenderPlan({
+    preset: '720p30',
+    slideCount: 3,
+    slideDurationMs: 2000,
+    transitionMs: 500
+  });
+  assert.equal(plan.width, 1280);
+  assert.equal(plan.height, 720);
+  assert.equal(plan.fps, 30);
+  assert.equal(plan.durationSec, 6);
+  assert.equal(plan.totalFrames, 180);
+
+  const f0 = C.frameToTimelineState(0, plan);
+  assert.equal(f0.tSec, 0);
+  assert.equal(f0.slideIndex, 0);
+  assert.equal(f0.inTransition, false);
+
+  // At t = 1.75s (frame 52.5 -> frame 53 = 1.7667s), inside transition 1.5s..2.0s of slide 0 -> 1
+  const fTrans = C.frameToTimelineState(53, plan);
+  assert.equal(fTrans.slideIndex, 0);
+  assert.equal(fTrans.nextSlideIndex, 1);
+  assert.equal(fTrans.inTransition, true);
+  assert.ok(fTrans.morphMix > 0 && fTrans.morphMix < 1);
+  assert.ok(fTrans.morphScatter > 0);
+
+  // Last frame stays on final slide without transition
+  const fLast = C.frameToTimelineState(179, plan);
+  assert.equal(fLast.slideIndex, 2);
+  assert.equal(fLast.inTransition, false);
+});
+
+test('particles PR B: SlideShowPro.html & Tauri permissions wiring checks', () => {
+  const html = fs.readFileSync(new URL('./SlideShowPro.html', import.meta.url), 'utf8');
+  assert.match(html, /id="particleDepthMode"/);
+  assert.match(html, /id="particleRenderBtn"/);
+  assert.match(html, /id="cast3dRender"/);
+  assert.ok(html.includes("DEPTH_ASSET_BASE = './vendor/depth/'"));
+  assert.ok(html.includes('C.createEnergyTrackCache(ENERGY_TRACKS_MAX)'));
+  assert.ok(html.includes('C.shouldInterceptParticleKey('));
+  assert.ok(html.includes('if (!qaModeActive()) return false;'));
+  assert.match(html, /renderAtTime: renderAtTime/);
+  assert.match(html, /renderMp4: renderMp4/);
+
+  // Ensure zero external URLs or innerHTML/eval in the particle module
+  const pStart = html.indexOf('/* Phase 2 PR A');
+  const pSection = html.slice(html.indexOf("var canvas = document.getElementById('particleCanvas');"));
+  assert.doesNotMatch(pSection, /https?:\/\//i, 'no external URLs in particle runtime');
+  assert.doesNotMatch(pSection, /\.innerHTML\s*=/, 'no innerHTML in particle runtime');
+  assert.doesNotMatch(pSection, /\beval\s*\(/, 'no eval in particle runtime');
+
+  // Verify Tauri command permissions match lib.rs
+  const lib = fs.readFileSync(new URL('./src-tauri/src/lib.rs', import.meta.url), 'utf8');
+  const perms = fs.readFileSync(new URL('./src-tauri/permissions/launch.toml', import.meta.url), 'utf8');
+  const caps = fs.readFileSync(new URL('./src-tauri/capabilities/default.json', import.meta.url), 'utf8');
+  for (const [cmd, perm] of [
+    ['particle_render_start', 'allow-particle-render-start'],
+    ['particle_render_frame', 'allow-particle-render-frame'],
+    ['particle_render_finish', 'allow-particle-render-finish'],
+    ['particle_render_cancel', 'allow-particle-render-cancel'],
+  ]) {
+    assert.ok(lib.includes('fn ' + cmd + '('), 'lib.rs defines ' + cmd);
+    assert.ok(perms.includes('identifier = "' + perm + '"'), 'launch.toml has ' + perm);
+    assert.ok(caps.includes('"' + perm + '"'), 'default.json has ' + perm);
+  }
 });

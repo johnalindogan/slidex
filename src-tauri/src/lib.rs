@@ -1,6 +1,7 @@
 mod audio_stat;
 mod cast;
 mod media_trash;
+mod particle_render;
 mod second_window;
 
 use std::collections::HashSet;
@@ -1443,6 +1444,65 @@ fn slidex_save_done(app: AppHandle) {
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
+
+#[derive(Serialize)]
+struct ParticleRenderResultDto {
+    output_path: String,
+    size_bytes: u64,
+    frames: u32,
+}
+
+#[tauri::command]
+fn particle_render_start(
+    width: u32,
+    height: u32,
+    fps: u32,
+    audio_path: Option<String>,
+    output_path: String,
+    mgr: State<'_, particle_render::ParticleRenderManager>,
+) -> Result<String, String> {
+    mgr.start_session(width, height, fps, audio_path, output_path)
+}
+
+#[tauri::command(async)]
+fn particle_render_frame(
+    session_id: String,
+    frame_index: u32,
+    png_base64: String,
+    mgr: State<'_, particle_render::ParticleRenderManager>,
+) -> Result<(), String> {
+    let raw = png_base64
+        .strip_prefix("data:image/png;base64,")
+        .unwrap_or(&png_base64);
+    let bytes = B64
+        .decode(raw)
+        .map_err(|e| format!("Invalid frame base64: {e}"))?;
+    mgr.write_frame(&session_id, frame_index, &bytes)
+}
+
+#[tauri::command(async)]
+fn particle_render_finish(
+    session_id: String,
+    mgr: State<'_, particle_render::ParticleRenderManager>,
+    allowed: State<'_, AllowedMedia>,
+) -> Result<ParticleRenderResultDto, String> {
+    let res = mgr.finish_session(&session_id)?;
+    allow_exact_paths(&allowed, &[PathBuf::from(&res.output_path)]);
+    Ok(ParticleRenderResultDto {
+        output_path: res.output_path,
+        size_bytes: res.size_bytes,
+        frames: res.frames,
+    })
+}
+
+#[tauri::command]
+fn particle_render_cancel(
+    session_id: String,
+    mgr: State<'_, particle_render::ParticleRenderManager>,
+) -> Result<bool, String> {
+    mgr.cancel_session(&session_id)
+}
+
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
@@ -1458,6 +1518,7 @@ pub fn run() {
         .manage(cast::CastState::default())
         .manage(ExitSaveGate::new())
         .manage(SecondWindowState::default())
+        .manage(particle_render::ParticleRenderManager::default())
         .invoke_handler(tauri::generate_handler![
             get_launch_paths,
             read_media_file,
@@ -1497,7 +1558,11 @@ pub fn run() {
             cast_log_dur_fallback,
             cast_get_tv_encoder,
             cast_set_tv_encoder,
-            slidex_save_done
+            slidex_save_done,
+            particle_render_start,
+            particle_render_frame,
+            particle_render_finish,
+            particle_render_cancel
         ])
         .setup(|app| {
             cast::startup_tv_cache();

@@ -18,3 +18,5 @@ android/app/src/main/assets/SlideShowPro.html
 android/app/src/main/assets/slidex-core.js
 android/app/src/main/assets/fonts/
 *.iml
+vendor/depth/
+ui/vendor/

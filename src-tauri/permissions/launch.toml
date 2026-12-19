@@ -192,3 +192,23 @@ commands.allow = ["cast_set_tv_encoder"]
 identifier = "allow-slidex-save-done"
 description = "Allow the page to ack a save before the window exits"
 commands.allow = ["slidex_save_done"]
+
+[[permission]]
+identifier = "allow-particle-render-start"
+description = "Allow starting an offline 3D Particle MP4 render session"
+commands.allow = ["particle_render_start"]
+
+[[permission]]
+identifier = "allow-particle-render-frame"
+description = "Allow streaming a rendered 3D Particle PNG frame to the active session"
+commands.allow = ["particle_render_frame"]
+
+[[permission]]
+identifier = "allow-particle-render-finish"
+description = "Allow encoding the rendered 3D Particle frames into an H.264/AAC MP4"
+commands.allow = ["particle_render_finish"]
+
+[[permission]]
+identifier = "allow-particle-render-cancel"
+description = "Allow cancelling an active 3D Particle MP4 render and cleaning up temp files"
+commands.allow = ["particle_render_cancel"]
