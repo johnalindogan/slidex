@@ -58,3 +58,24 @@ for (const name of REQUIRED_FONTS) {
 }
 console.log('Synced SlideShowPro.html -> ui/index.html');
 console.log(`Synced fonts/ -> ui/fonts/ (${REQUIRED_FONTS.length} required files)`);
+
+// Optional offline AI depth assets (fetched via npm run fetch-depth; gitignored)
+const depthSrc = join(root, 'vendor', 'depth');
+const depthDest = join(destDir, 'vendor', 'depth');
+const DEPTH_FILES = [
+  'model_quantized.onnx',
+  'ort.wasm.min.js',
+  'ort-wasm-simd-threaded.mjs',
+  'ort-wasm-simd-threaded.wasm',
+  'ATTRIBUTION.txt',
+];
+if (existsSync(depthSrc)) {
+  const present = DEPTH_FILES.filter((name) => existsSync(join(depthSrc, name)));
+  if (present.length) {
+    mkdirSync(depthDest, { recursive: true });
+    for (const name of present) {
+      copyFileSync(join(depthSrc, name), join(depthDest, name));
+    }
+    console.log(`Synced vendor/depth/ -> ui/vendor/depth/ (${present.length} files)`);
+  }
+}

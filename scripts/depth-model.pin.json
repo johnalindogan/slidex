@@ -1,0 +1,54 @@
+{
+  "schema_version": 1,
+  "model": {
+    "name": "Depth Anything V2 Small (quantized ONNX)",
+    "repo": "onnx-community/depth-anything-v2-small",
+    "base_model": "depth-anything/Depth-Anything-V2-Small",
+    "license": "Apache-2.0",
+    "license_url": "https://www.apache.org/licenses/LICENSE-2.0",
+    "url": "https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model_quantized.onnx",
+    "filename": "model_quantized.onnx",
+    "bytes": 27258801,
+    "sha256": "fcf51f1b230362b28690bb9d1809bf0431f29cad20534e3f589bd7285547f20d",
+    "input_name": "pixel_values",
+    "output_name": "predicted_depth",
+    "patch_multiple": 14,
+    "default_input_size": 252,
+    "native_input_size": 518,
+    "image_mean": [
+      0.485,
+      0.456,
+      0.406
+    ],
+    "image_std": [
+      0.229,
+      0.224,
+      0.225
+    ]
+  },
+  "runtime": {
+    "name": "onnxruntime-web",
+    "version": "1.20.1",
+    "license": "MIT",
+    "license_url": "https://opensource.org/licenses/MIT",
+    "tarball_url": "https://registry.npmjs.org/onnxruntime-web/-/onnxruntime-web-1.20.1.tgz",
+    "tarball_sha256": "0a38facf0672dfaaeaf352e8a9f44533732b60b4af93b9dd507fe7c2d2be437b",
+    "files": [
+      {
+        "archive_path": "package/dist/ort.wasm.min.js",
+        "filename": "ort.wasm.min.js",
+        "sha256": "e66568724f8848e57cc2a56e4bea3a5b86ce3ff81b2da11eac8ed7ab02b27bd4"
+      },
+      {
+        "archive_path": "package/dist/ort-wasm-simd-threaded.mjs",
+        "filename": "ort-wasm-simd-threaded.mjs",
+        "sha256": "745eb7c0ce6f18a6aa521971b2877babc7ffb27eecb58ab3bc6e5ef4692672e8"
+      },
+      {
+        "archive_path": "package/dist/ort-wasm-simd-threaded.wasm",
+        "filename": "ort-wasm-simd-threaded.wasm",
+        "sha256": "207d02be4591c156b0a98f024f3d58005b5b04c92274d759fb390338c63559ea"
+      }
+    ]
+  }
+}

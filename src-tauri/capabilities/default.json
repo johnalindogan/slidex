@@ -61,6 +61,10 @@
     "allow-cast-log-dur-fallback",
     "allow-cast-get-tv-encoder",
     "allow-cast-set-tv-encoder",
-    "allow-slidex-save-done"
+    "allow-slidex-save-done",
+    "allow-particle-render-start",
+    "allow-particle-render-frame",
+    "allow-particle-render-finish",
+    "allow-particle-render-cancel"
   ]
 }

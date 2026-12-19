@@ -3375,6 +3375,270 @@
     };
   }
 
+
+  /* ============================================================================
+     Phase 2 (PR B): Carry-forward cleanups, AI Depth Anything V2 Small helpers,
+     and deterministic offline MP4 render timeline math
+     ============================================================================ */
+
+  var DEPTH_MODEL_DEFAULTS = {
+    inputSize: 252,
+    nativeInputSize: 518,
+    patchMultiple: 14,
+    inputName: 'pixel_values',
+    outputName: 'predicted_depth',
+    mean: [0.485, 0.456, 0.406],
+    std: [0.229, 0.224, 0.225]
+  };
+
+  var DEPTH_MODES = ['auto', 'ai', 'heuristic'];
+
+  function resolveDepthMode(mode) {
+    return DEPTH_MODES.indexOf(mode) >= 0 ? mode : 'auto';
+  }
+
+  /** True LRU cache for offline music energy tracks (re-inserts on get & set). */
+  function createEnergyTrackCache(maxEntries) {
+    var limit = Math.max(1, Math.floor(Number(maxEntries) || 24));
+    var map = new Map();
+    return {
+      get: function (key) {
+        if (!key || !map.has(key)) return null;
+        var val = map.get(key);
+        map.delete(key);
+        map.set(key, val);
+        return val;
+      },
+      set: function (key, val) {
+        if (!key) return;
+        if (map.has(key)) map.delete(key);
+        map.set(key, val);
+        while (map.size > limit) {
+          var oldest = map.keys().next().value;
+          map.delete(oldest);
+        }
+      },
+      has: function (key) {
+        return !!(key && map.has(key));
+      },
+      clear: function () {
+        map.clear();
+      },
+      size: function () {
+        return map.size;
+      },
+      keys: function () {
+        return Array.from(map.keys());
+      }
+    };
+  }
+
+  /** Gate QA-only hooks (e.g. setTestAudioOverride) behind explicit QA opt-in. */
+  function isQaModeEnabled(opts) {
+    var o = opts || {};
+    if (o.qaGlobal === true) return true;
+    var search = typeof o.search === 'string' ? o.search : '';
+    if (search) {
+      var q = search.charAt(0) === '?' ? search.slice(1) : search;
+      var parts = q.split('&');
+      for (var i = 0; i < parts.length; i++) {
+        var kv = parts[i].split('=');
+        if (kv[0] === 'qa' && (kv[1] === '1' || kv[1] === 'true')) return true;
+      }
+    }
+    return false;
+  }
+
+  /** Decide whether capture-phase particle keys (r/R/[ / ]) should be intercepted. */
+  function shouldInterceptParticleKey(opts) {
+    var o = opts || {};
+    if (!o.enabled || o.detached) return false;
+    if (o.shortcutEditorListening || o.shortcutEditorOpen) return false;
+    var tag = o.targetTag ? String(o.targetTag).toUpperCase() : '';
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || o.isContentEditable) return false;
+    if (o.ctrlKey || o.metaKey || o.altKey) return false;
+    var k = o.key;
+    return k === 'r' || k === 'R' || k === '[' || k === ']';
+  }
+
+  /** Aspect-preserving multiple-of-14 dimensions for Depth Anything V2 Small ONNX input. */
+  function computeDepthInputDims(srcW, srcH, maxDim, patchMultiple) {
+    var mult = Math.max(1, Math.floor(Number(patchMultiple) || DEPTH_MODEL_DEFAULTS.patchMultiple));
+    var cap = Math.max(mult, Math.floor(Number(maxDim) || DEPTH_MODEL_DEFAULTS.inputSize));
+    var w = Math.max(1, Math.floor(Number(srcW) || 1));
+    var h = Math.max(1, Math.floor(Number(srcH) || 1));
+    var scale = Math.min(1, cap / Math.max(w, h));
+    var rw = Math.max(mult, Math.round((w * scale) / mult) * mult);
+    var rh = Math.max(mult, Math.round((h * scale) / mult) * mult);
+    if (rw > cap) rw = Math.max(mult, Math.floor(cap / mult) * mult);
+    if (rh > cap) rh = Math.max(mult, Math.floor(cap / mult) * mult);
+    return { width: rw, height: rh };
+  }
+
+  /** Convert RGBA pixel buffer (width x height) to NCHW Float32Array normalized with ImageNet mean/std. */
+  function preprocessDepthImage(rgba, width, height, opts) {
+    var w = Math.max(1, width | 0);
+    var h = Math.max(1, height | 0);
+    var n = w * h;
+    var o = opts || {};
+    var mean = Array.isArray(o.mean) && o.mean.length === 3 ? o.mean : DEPTH_MODEL_DEFAULTS.mean;
+    var std = Array.isArray(o.std) && o.std.length === 3 ? o.std : DEPTH_MODEL_DEFAULTS.std;
+    var out = new Float32Array(3 * n);
+    var inv255 = 1 / 255;
+    var invStd0 = 1 / std[0], invStd1 = 1 / std[1], invStd2 = 1 / std[2];
+    var m0 = mean[0], m1 = mean[1], m2 = mean[2];
+    for (var i = 0; i < n; i++) {
+      var p = i * 4;
+      out[i] = ((rgba[p] * inv255) - m0) * invStd0;
+      out[n + i] = ((rgba[p + 1] * inv255) - m1) * invStd1;
+      out[2 * n + i] = ((rgba[p + 2] * inv255) - m2) * invStd2;
+    }
+    return out;
+  }
+
+  /** Normalize raw ONNX predicted_depth tensor into [0, 1] Float32Array with percentile outlier clipping. */
+  function postprocessDepthOutput(rawDepth, width, height, opts) {
+    var w = Math.max(1, width | 0);
+    var h = Math.max(1, height | 0);
+    var n = w * h;
+    var out = new Float32Array(n);
+    if (!rawDepth || rawDepth.length < n) {
+      out.fill(0.5);
+      return { width: w, height: h, data: out, source: 'ai-depth-v2-small', min: 0.5, max: 0.5, span: 0 };
+    }
+    var o = opts || {};
+    var invert = !!o.invert;
+    var clipPct = typeof o.clipPercentile === 'number' ? Math.max(0, Math.min(0.15, o.clipPercentile)) : 0.01;
+    var finite = [];
+    for (var i = 0; i < n; i++) {
+      var v = rawDepth[i];
+      if (Number.isFinite(v)) finite.push(v);
+    }
+    if (!finite.length) {
+      out.fill(0.5);
+      return { width: w, height: h, data: out, source: 'ai-depth-v2-small', min: 0.5, max: 0.5, span: 0 };
+    }
+    finite.sort(function (a, b) { return a - b; });
+    var loIdx = Math.min(finite.length - 1, Math.floor(finite.length * clipPct));
+    var hiIdx = Math.max(loIdx, Math.min(finite.length - 1, Math.floor(finite.length * (1 - clipPct))));
+    var lo = finite[loIdx];
+    var hi = finite[hiIdx];
+    var span = hi - lo;
+    if (!(span > 1e-6)) {
+      lo = finite[0];
+      hi = finite[finite.length - 1];
+      span = hi - lo;
+    }
+    if (!(span > 1e-6)) {
+      out.fill(0.5);
+      return { width: w, height: h, data: out, source: 'ai-depth-v2-small', min: lo, max: hi, span: 0 };
+    }
+    var invSpan = 1 / span;
+    for (var j = 0; j < n; j++) {
+      var raw = rawDepth[j];
+      var norm = Number.isFinite(raw) ? (raw - lo) * invSpan : 0.5;
+      if (norm < 0) norm = 0;
+      else if (norm > 1) norm = 1;
+      out[j] = invert ? (1 - norm) : norm;
+    }
+    return { width: w, height: h, data: out, source: 'ai-depth-v2-small', min: lo, max: hi, span: span };
+  }
+
+  /** Validate scripts/depth-model.pin.json manifest structure & 64-hex SHA-256 pins. */
+  function validateDepthPinManifest(manifest) {
+    var errors = [];
+    var hex64 = /^[0-9a-f]{64}$/i;
+    if (!manifest || typeof manifest !== 'object') {
+      return { ok: false, errors: ['manifest must be an object'] };
+    }
+    var m = manifest.model;
+    if (!m || typeof m !== 'object') {
+      errors.push('missing model section');
+    } else {
+      if (m.license !== 'Apache-2.0') errors.push('model license must be Apache-2.0');
+      if (typeof m.url !== 'string' || !/^https:\/\//.test(m.url)) errors.push('model url must be https');
+      if (!hex64.test(String(m.sha256 || ''))) errors.push('model sha256 must be 64 hex chars');
+      if (!(typeof m.bytes === 'number' && m.bytes > 0)) errors.push('model bytes must be positive');
+      if (typeof m.filename !== 'string' || !m.filename) errors.push('model filename required');
+    }
+    var r = manifest.runtime;
+    if (!r || typeof r !== 'object') {
+      errors.push('missing runtime section');
+    } else {
+      if (r.license !== 'MIT') errors.push('runtime license must be MIT');
+      if (typeof r.tarball_url !== 'string' || !/^https:\/\//.test(r.tarball_url)) errors.push('runtime tarball_url must be https');
+      if (!hex64.test(String(r.tarball_sha256 || ''))) errors.push('runtime tarball_sha256 must be 64 hex chars');
+      if (!Array.isArray(r.files) || r.files.length === 0) {
+        errors.push('runtime files list required');
+      } else {
+        for (var i = 0; i < r.files.length; i++) {
+          var f = r.files[i];
+          if (!f || !f.filename || !f.archive_path || !hex64.test(String(f.sha256 || ''))) {
+            errors.push('runtime file #' + i + ' missing filename/archive_path/sha256');
+          }
+        }
+      }
+    }
+    return { ok: errors.length === 0, errors: errors };
+  }
+
+  /** Deterministic offline MP4 render presets & timeline math. */
+  var PARTICLE_RENDER_PRESETS = {
+    '720p30': { id: '720p30', label: '720p · 30 fps (Cast)', width: 1280, height: 720, fps: 30 },
+    '1080p30': { id: '1080p30', label: '1080p · 30 fps', width: 1920, height: 1080, fps: 30 },
+    '720p24': { id: '720p24', label: '720p · 24 fps (Fast)', width: 1280, height: 720, fps: 24 }
+  };
+
+  function computeParticleRenderPlan(opts) {
+    var o = opts || {};
+    var preset = PARTICLE_RENDER_PRESETS[o.preset] || PARTICLE_RENDER_PRESETS['720p30'];
+    var width = Math.max(320, Math.min(3840, Math.floor((Number(o.width) || preset.width) / 2) * 2));
+    var height = Math.max(240, Math.min(2160, Math.floor((Number(o.height) || preset.height) / 2) * 2));
+    var fps = Math.max(10, Math.min(60, Math.round(Number(o.fps) || preset.fps)));
+    var slideCount = Math.max(1, Math.floor(Number(o.slideCount) || 1));
+    var slideDurationMs = Math.max(500, Math.min(60000, Math.round(Number(o.slideDurationMs) || 4000)));
+    var transitionMs = Math.max(0, Math.min(Math.floor(slideDurationMs * 0.5), Math.round(Number(o.transitionMs) || 600)));
+    var rawDurationSec = (slideCount * slideDurationMs) / 1000;
+    var maxDurationSec = typeof o.maxDurationSec === 'number' && o.maxDurationSec > 0 ? o.maxDurationSec : 300;
+    var durationSec = Math.min(rawDurationSec, maxDurationSec);
+    var totalFrames = Math.max(1, Math.round(durationSec * fps));
+    return {
+      width: width,
+      height: height,
+      fps: fps,
+      slideCount: slideCount,
+      slideDurationMs: slideDurationMs,
+      transitionMs: transitionMs,
+      durationSec: durationSec,
+      totalFrames: totalFrames
+    };
+  }
+
+  function frameToTimelineState(frameIndex, plan) {
+    var p = plan || computeParticleRenderPlan({});
+    var idx = Math.max(0, Math.min(p.totalFrames - 1, Math.floor(Number(frameIndex) || 0)));
+    var tSec = idx / p.fps;
+    var tMs = tSec * 1000;
+    var slideIndex = Math.min(p.slideCount - 1, Math.floor(tMs / p.slideDurationMs));
+    var localMs = tMs - slideIndex * p.slideDurationMs;
+    var nextSlideIndex = slideIndex + 1 < p.slideCount ? slideIndex + 1 : slideIndex;
+    var transStartMs = p.slideDurationMs - p.transitionMs;
+    var inTransition = p.slideCount > 1 && nextSlideIndex !== slideIndex && p.transitionMs > 0 && localMs >= transStartMs;
+    var morph = inTransition
+      ? computeMorphProgress({ elapsedMs: localMs - transStartMs, durationMs: p.transitionMs, beatAligned: false })
+      : { raw: 1, mix: 1, scatter: 0 };
+    return {
+      frameIndex: idx,
+      tSec: tSec,
+      slideIndex: slideIndex,
+      nextSlideIndex: inTransition ? nextSlideIndex : slideIndex,
+      inTransition: inTransition,
+      morphRaw: morph.raw,
+      morphMix: inTransition ? morph.mix : 1,
+      morphScatter: inTransition ? morph.scatter : 0
+    };
+  }
+
   root.SlideXCore = {
     loadedIndexAfterRemove: loadedIndexAfterRemove,
     BEAT_ANALYZER_VERSION: BEAT_ANALYZER_VERSION,
@@ -3605,6 +3869,19 @@
     createFpsGuard: createFpsGuard,
     computeMorphProgress: computeMorphProgress,
     planBeatMorphStart: planBeatMorphStart,
-    clampParticleOrbit: clampParticleOrbit
+    clampParticleOrbit: clampParticleOrbit,
+    DEPTH_MODEL_DEFAULTS: DEPTH_MODEL_DEFAULTS,
+    DEPTH_MODES: DEPTH_MODES,
+    resolveDepthMode: resolveDepthMode,
+    createEnergyTrackCache: createEnergyTrackCache,
+    isQaModeEnabled: isQaModeEnabled,
+    shouldInterceptParticleKey: shouldInterceptParticleKey,
+    computeDepthInputDims: computeDepthInputDims,
+    preprocessDepthImage: preprocessDepthImage,
+    postprocessDepthOutput: postprocessDepthOutput,
+    validateDepthPinManifest: validateDepthPinManifest,
+    PARTICLE_RENDER_PRESETS: PARTICLE_RENDER_PRESETS,
+    computeParticleRenderPlan: computeParticleRenderPlan,
+    frameToTimelineState: frameToTimelineState
   };
 })(typeof globalThis !== 'undefined' ? globalThis : this);

@@ -10,7 +10,8 @@
     "sync-android": "node scripts/sync-android-ui.mjs",
     "tauri": "tauri",
     "dev": "node scripts/check-html-scripts.mjs && node scripts/sync-ui.mjs && tauri dev",
-    "build": "node scripts/check-html-scripts.mjs && node scripts/sync-ui.mjs && tauri build"
+    "build": "node scripts/check-html-scripts.mjs && node scripts/sync-ui.mjs && tauri build",
+    "fetch-depth": "node scripts/fetch-depth-assets.mjs"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2"

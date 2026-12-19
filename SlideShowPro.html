@@ -958,6 +958,9 @@ body.ssp-playlist-window #dock-toggle-btn {
 #particleHud button.on{background:rgba(99,102,241,.42);border-color:rgba(129,140,248,.75);}
 #particleHud button:hover,#particleHud select:hover{background:rgba(255,255,255,.16);}
 #particleHud .ph-lbl{font-size:11px;color:rgba(238,242,255,.72);}
+#particleDepthStatus{font-size:11px;color:#a5b4fc;min-width:34px;text-align:center;}
+#particleRenderProgress{display:none;align-items:center;gap:6px;margin-left:4px;padding-left:8px;border-left:1px solid rgba(255,255,255,.16);font-size:11px;color:#fde68a;}
+#particleRenderProgress.on{display:inline-flex;}
 #particleDebug{position:absolute;top:14px;left:14px;z-index:15;display:none;padding:8px 10px;border-radius:8px;background:rgba(8,10,16,.82);border:1px solid rgba(255,255,255,.14);color:#cbd5e1;font:500 11px/1.45 'JetBrains Mono',ui-monospace,monospace;pointer-events:none;white-space:pre;}
 #particleDebug.on{display:block;}
 #bparticles.on,#toolParticles.on{background:rgba(99,102,241,.35);border-color:rgba(129,140,248,.75);color:#fff;}
@@ -1099,7 +1102,15 @@ body.ssp-playlist-window #bmusic,body.ssp-playlist-window #musicTab{display:none
       </select>
       <button type="button" id="particleAuto" class="on" title="Auto-downgrade quality if FPS drops">Auto</button>
       <button type="button" id="particleReset" title="Reset 3D orbit and zoom (R)">Reset</button>
+      <select id="particleDepthMode" title="Depth map source (offline AI or instant heuristic)" aria-label="Depth source">
+        <option value="auto" selected>Depth: Auto (AI)</option>
+        <option value="ai">Depth: AI</option>
+        <option value="heuristic">Depth: Fast</option>
+      </select>
+      <span id="particleDepthStatus" class="ph-lbl" aria-live="polite">Fast</span>
+      <button type="button" id="particleRenderBtn" title="Render 3D Particles to offline H.264 MP4">MP4</button>
       <button type="button" id="particleDbgBtn" title="Toggle FPS &amp; audio debug overlay">FPS</button>
+      <span id="particleRenderProgress" role="status" aria-live="polite"><span id="particleRenderLabel">Rendering…</span><button type="button" id="particleRenderCancel">Cancel</button></span>
     </div>
     <div id="particleDebug" aria-hidden="true"></div>
   </div>
@@ -8274,6 +8285,7 @@ try { initPlaylistWindowSync(); } catch (e) { console.warn('playlist window sync
   </div>
   <div class="row">
     <button type="button" id="castStart">Cast slideshow</button>
+    <button type="button" id="cast3dRender" title="Render 3D Particles to H.264 MP4 and cast it to this TV">Cast 3D MP4</button>
     <button type="button" id="castDisconnect">Disconnect</button>
     <button type="button" id="castLog">Copy Cast log path</button>
     <button type="button" id="castClose">Close</button>
@@ -8308,6 +8320,7 @@ try { initPlaylistWindowSync(); } catch (e) { console.warn('playlist window sync
   var sel = document.getElementById("castDevice");
   var hostEl = document.getElementById("castHost");
   var portEl = document.getElementById("castPort");
+  var cast3dBtn = document.getElementById("cast3dRender");
   if (!panel || !statusEl || !sel) return;
 
   var devices = [];
@@ -8929,6 +8942,38 @@ try { initPlaylistWindowSync(); } catch (e) { console.warn('playlist window sync
     });
   });
 
+  window.sspCastLoadRenderedMp4 = function (mp4Path) {
+    if (!mp4Path) return Promise.reject(new Error("Missing rendered MP4 path."));
+    if (!castActive || !window.__sspCastActive) {
+      setStatus("Rendered 3D MP4 saved. Connect to a TV first to cast it.");
+      return Promise.resolve(false);
+    }
+    return call("cast_set_playlist", { paths: [mp4Path] }).then(function () {
+      return call("cast_load", { path: mp4Path, autoplay: true, source: "user" });
+    }).then(function () {
+      setStatus("Casting 3D Particles MP4 to TV.");
+      return true;
+    });
+  };
+  if (cast3dBtn) {
+    cast3dBtn.addEventListener("click", function () {
+      if (!window.sspParticles || typeof window.sspParticles.renderMp4 !== "function") {
+        setStatus("3D Particle renderer is not ready.");
+        return;
+      }
+      if (!castActive || !window.__sspCastActive) {
+        setStatus("Connect to a TV first, then click Cast 3D MP4.");
+        return;
+      }
+      setStatus("Rendering 3D Particles MP4 for TV…");
+      window.sspParticles.renderMp4({ castAfter: true, preset: "720p30" }).then(function (res) {
+        if (res && res.output_path) setStatus("Casting 3D Particles MP4 (" + res.frames + " frames).");
+      }).catch(function (e) {
+        setStatus((e && e.message) ? e.message : String(e));
+      });
+    });
+  }
+
   setInterval(watchNetwork, 2000);
   setInterval(poll, 400);
   watchNetwork();
@@ -9196,25 +9241,23 @@ try { initPlaylistWindowSync(); } catch (e) { console.warn('playlist window sync
     return b && b.state === 'ok' && C.beatGridUsable(b.grid) ? b.grid : null;
   }
   /** slideMs() asks for the slide delay. Beat sync covers this PC only; while casting the TV keeps fixed timing. */
-  var energyTracks = Object.create(null);
-  var energyOrder = [];
   var ENERGY_TRACKS_MAX = 24;
+  var energyTracks = (typeof C.createEnergyTrackCache === 'function')
+    ? C.createEnergyTrackCache(ENERGY_TRACKS_MAX)
+    : { _m: Object.create(null), get: function (k) { return this._m[k] || null; }, set: function (k, v) { this._m[k] = v; }, has: function (k) { return !!this._m[k]; }, clear: function () { this._m = Object.create(null); }, keys: function () { return Object.keys(this._m); } };
   function rememberEnergyTrack(p, track) {
-    if (!Object.prototype.hasOwnProperty.call(energyTracks, p)) energyOrder.push(p);
-    energyTracks[p] = track;
-    while (energyOrder.length > ENERGY_TRACKS_MAX) {
-      var old = energyOrder.shift();
-      if (old !== p) delete energyTracks[old];
-    }
+    energyTracks.set(p, track);
   }
   window.sspMusicClearEnergyTracks = function () {
-    energyTracks = Object.create(null);
-    energyOrder = [];
+    energyTracks.clear();
+  };
+  window.sspMusicEnergyCacheKeys = function () {
+    return energyTracks.keys();
   };
   var energyBusy = Object.create(null);
   function ensureCurrentEnergyTrack() {
     var t = q.tracks[loadedIdx];
-    if (!t || !t.path || energyTracks[t.path] || energyBusy[t.path]) return;
+    if (!t || !t.path || energyTracks.get(t.path) || energyBusy[t.path]) return;
     if (typeof C.extractAudioBands !== 'function') return;
     var p = t.path;
     energyBusy[p] = true;
@@ -9241,7 +9284,7 @@ try { initPlaylistWindowSync(); } catch (e) { console.warn('playlist window sync
       beatMode: beatMode,
       trackPath: t ? t.path : null,
       grid: currentGrid(),
-      energyTrack: (t && energyTracks[t.path]) ? energyTracks[t.path] : null
+      energyTrack: (t && t.path) ? energyTracks.get(t.path) : null
     };
   };
   window.sspBeatSnapMs = function (ms) {
@@ -9483,6 +9526,12 @@ try { initPlaylistWindowSync(); } catch (e) { console.warn('playlist window sync
   var btnAuto = document.getElementById('particleAuto');
   var btnReset = document.getElementById('particleReset');
   var btnDbg = document.getElementById('particleDbgBtn');
+  var selDepthMode = document.getElementById('particleDepthMode');
+  var depthStatusEl = document.getElementById('particleDepthStatus');
+  var btnRenderMp4 = document.getElementById('particleRenderBtn');
+  var renderProgEl = document.getElementById('particleRenderProgress');
+  var renderLabelEl = document.getElementById('particleRenderLabel');
+  var btnRenderCancel = document.getElementById('particleRenderCancel');
 
   if (!isMain || !canvas) {
     if (btnPrimary) btnPrimary.hidden = true;
@@ -9763,6 +9812,163 @@ try { initPlaylistWindowSync(); } catch (e) { console.warn('playlist window sync
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
   }
 
+  // Phase 2 PR B: Offline AI Depth Anything V2 Small provider (local ./vendor/depth/ only, zero external URLs)
+  var depthMode = 'auto'; // 'auto' | 'ai' | 'heuristic'
+  var aiOrtReadyPromise = null;
+  var aiSessionPromise = null;
+  var aiUnavailableReason = null;
+  var aiDepthRequestSeq = 0;
+  var aiOffCanvas = document.createElement('canvas');
+  var aiOffCtx = aiOffCanvas.getContext('2d', { willReadFrequently: true });
+  var DEPTH_ASSET_BASE = './vendor/depth/';
+
+  function setDepthStatusBadge(text) {
+    if (depthStatusEl) depthStatusEl.textContent = text;
+  }
+
+  function qaModeActive() {
+    return typeof C.isQaModeEnabled === 'function'
+      ? C.isQaModeEnabled({
+          qaGlobal: window.__SLIDEX_QA__ === true,
+          search: (typeof window !== 'undefined' && window.location) ? window.location.search : ''
+        })
+      : (window.__SLIDEX_QA__ === true);
+  }
+
+  function loadLocalOrtScript() {
+    if (window.ort && window.ort.InferenceSession) return Promise.resolve(window.ort);
+    if (aiOrtReadyPromise) return aiOrtReadyPromise;
+    aiOrtReadyPromise = new Promise(function (resolve, reject) {
+      var s = document.createElement('script');
+      s.src = DEPTH_ASSET_BASE + 'ort.wasm.min.js';
+      s.async = true;
+      s.onload = function () {
+        if (window.ort && window.ort.InferenceSession) {
+          try {
+            window.ort.env.wasm.wasmPaths = new URL(DEPTH_ASSET_BASE, window.location.href).href;
+            window.ort.env.wasm.numThreads = 1;
+            window.ort.env.wasm.proxy = false;
+          } catch (_) {}
+          resolve(window.ort);
+        } else {
+          reject(new Error('Local onnxruntime-web did not initialize'));
+        }
+      };
+      s.onerror = function () {
+        reject(new Error('Local onnxruntime-web not found at ' + DEPTH_ASSET_BASE));
+      };
+      document.head.appendChild(s);
+    }).catch(function (err) {
+      aiOrtReadyPromise = null;
+      throw err;
+    });
+    return aiOrtReadyPromise;
+  }
+
+  function getAiDepthSession() {
+    if (aiUnavailableReason) return Promise.reject(new Error(aiUnavailableReason));
+    if (aiSessionPromise) return aiSessionPromise;
+    aiSessionPromise = loadLocalOrtScript().then(function (ort) {
+      return fetch(DEPTH_ASSET_BASE + 'model_quantized.onnx').then(function (res) {
+        if (!res.ok) throw new Error('Local AI depth model HTTP ' + res.status);
+        return res.arrayBuffer();
+      }).then(function (modelBytes) {
+        if (!modelBytes || modelBytes.byteLength < 1024) throw new Error('Local AI depth model is empty');
+        return ort.InferenceSession.create(new Uint8Array(modelBytes), {
+          executionProviders: ['wasm'],
+          graphOptimizationLevel: 'all'
+        });
+      });
+    }).catch(function (err) {
+      aiSessionPromise = null;
+      aiUnavailableReason = (err && err.message) ? err.message : 'AI depth unavailable';
+      throw err;
+    });
+    return aiSessionPromise;
+  }
+
+  function computeAiDepthForImg(img, slideMeta) {
+    var natW = img.naturalWidth || img.width || 1;
+    var natH = img.naturalHeight || img.height || 1;
+    var dims = C.computeDepthInputDims(natW, natH, C.DEPTH_MODEL_DEFAULTS.inputSize, C.DEPTH_MODEL_DEFAULTS.patchMultiple);
+    var key = C.depthCacheKey(Object.assign({}, slideMeta || {}, { width: dims.width, height: dims.height, name: ((slideMeta && slideMeta.name) || '') + '#ai-v2s' }));
+    var cached = key ? depthCache.get(key) : null;
+    if (cached) {
+      return Promise.resolve(Object.assign({}, cached, { cached: true }));
+    }
+    var rgba;
+    try {
+      aiOffCanvas.width = dims.width;
+      aiOffCanvas.height = dims.height;
+      aiOffCtx.clearRect(0, 0, dims.width, dims.height);
+      aiOffCtx.drawImage(img, 0, 0, dims.width, dims.height);
+      rgba = aiOffCtx.getImageData(0, 0, dims.width, dims.height).data;
+    } catch (_) {
+      return Promise.reject(new Error('cross-origin image'));
+    }
+    var nchw = C.preprocessDepthImage(rgba, dims.width, dims.height);
+    return getAiDepthSession().then(function (session) {
+      var ort = window.ort;
+      var inName = (session.inputNames && session.inputNames[0]) || C.DEPTH_MODEL_DEFAULTS.inputName;
+      var tensor = new ort.Tensor('float32', nchw, [1, 3, dims.height, dims.width]);
+      var feeds = {};
+      feeds[inName] = tensor;
+      return session.run(feeds).then(function (results) {
+        var outName = (session.outputNames && session.outputNames[0]) || C.DEPTH_MODEL_DEFAULTS.outputName;
+        var outTensor = results[outName] || results[Object.keys(results)[0]];
+        if (!outTensor || !outTensor.data) throw new Error('Empty AI depth output');
+        var outDims = outTensor.dims || [];
+        var oh = outDims.length >= 2 ? outDims[outDims.length - 2] : dims.height;
+        var ow = outDims.length >= 1 ? outDims[outDims.length - 1] : dims.width;
+        var dm = C.postprocessDepthOutput(outTensor.data, ow, oh);
+        if (key) depthCache.set(key, dm);
+        return dm;
+      });
+    });
+  }
+
+  function scheduleAiDepthUpgrade(img, slideMeta, expectedSlideKey) {
+    if (depthMode === 'heuristic') {
+      setDepthStatusBadge('Fast');
+      return Promise.resolve(null);
+    }
+    var seq = ++aiDepthRequestSeq;
+    setDepthStatusBadge('AI…');
+    return new Promise(function (resolve) { setTimeout(resolve, 16); }).then(function () {
+      if (seq !== aiDepthRequestSeq || !enabled || currentSlideKey !== expectedSlideKey) return null;
+      return computeAiDepthForImg(img, slideMeta);
+    }).then(function (dm) {
+      if (!dm) return null;
+      if (seq !== aiDepthRequestSeq || !enabled || currentSlideKey !== expectedSlideKey || !gl || contextLost) return dm;
+      uploadDepthTexture(texDepthB, dm);
+      if (!morphActive) uploadDepthTexture(texDepthA, dm);
+      currentDepthSource = dm.cached ? 'ai-depth-v2-small (cached)' : 'ai-depth-v2-small';
+      setDepthStatusBadge('AI');
+      return dm;
+    }).catch(function () {
+      if (seq === aiDepthRequestSeq) {
+        setDepthStatusBadge(aiUnavailableReason ? 'Fast (fallback)' : 'Fast');
+      }
+      return null;
+    });
+  }
+
+  function setDepthMode(nextMode) {
+    depthMode = C.resolveDepthMode(nextMode);
+    if (selDepthMode) selDepthMode.value = depthMode;
+    if (depthMode === 'heuristic') {
+      aiDepthRequestSeq++;
+      setDepthStatusBadge('Fast');
+    } else if (aiUnavailableReason) {
+      setDepthStatusBadge('Fast (fallback)');
+    }
+    if (enabled && hasSlideB) {
+      currentSlideKey = null;
+      loadCurrentSlideIntoGpu(false);
+    }
+    return depthMode;
+  }
+
   function computeDepthForImg(img, slideMeta) {
     var maxDim = C.PARTICLE_DEPTH_DEFAULT_MAX_DIM || 256;
     var natW = img.naturalWidth || img.width || 1;
@@ -9855,6 +10061,12 @@ try { initPlaylistWindowSync(); } catch (e) { console.warn('playlist window sync
       return;
     }
 
+    if (depthMode !== 'heuristic') {
+      scheduleAiDepthUpgrade(img, info.item || { id: img.src }, key);
+    } else {
+      setDepthStatusBadge('Fast');
+    }
+
     if (!hasSlideA) {
       // First slide: copy B into A so morph starts clean
       try {
@@ -9889,11 +10101,247 @@ try { initPlaylistWindowSync(); } catch (e) { console.warn('playlist window sync
   }
 
   function getMusicState() {
-    if (testAudioOverride) return testAudioOverride;
+    if (testAudioOverride && qaModeActive()) return testAudioOverride;
     if (typeof window.sspMusicParticleState === 'function') {
       return window.sspMusicParticleState();
     }
     return { currentTime: 0, paused: true, syncOffsetMs: 0, beatMode: 'off', grid: null, energyTrack: null };
+  }
+
+  function drawParticlePass(params) {
+    gl.clearColor(0.02, 0.024, 0.04, 1.0);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+    gl.useProgram(program);
+    gl.bindVertexArray(vao);
+
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, texColorA);
+    gl.uniform1i(uniforms.uColorA, 0);
+
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, texDepthA);
+    gl.uniform1i(uniforms.uDepthA, 1);
+
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D, texColorB);
+    gl.uniform1i(uniforms.uColorB, 2);
+
+    gl.activeTexture(gl.TEXTURE3);
+    gl.bindTexture(gl.TEXTURE_2D, texDepthB);
+    gl.uniform1i(uniforms.uDepthB, 3);
+
+    var viewAspect = canvas.width / Math.max(1, canvas.height);
+    gl.uniform1f(uniforms.uAspectA, aspectA);
+    gl.uniform1f(uniforms.uAspectB, aspectB);
+    gl.uniform1f(uniforms.uViewAspect, viewAspect);
+    gl.uniform1f(uniforms.uMorphMix, params.morphMix);
+    gl.uniform1f(uniforms.uMorphScatter, params.morphScatter);
+    gl.uniform1f(uniforms.uTime, params.tSec);
+    gl.uniform1f(uniforms.uBass, params.bass);
+    gl.uniform1f(uniforms.uMid, params.mid);
+    gl.uniform1f(uniforms.uTreble, params.treble);
+    gl.uniform1f(uniforms.uBeatPulse, params.beatPulse);
+    gl.uniform1f(uniforms.uAmbient, params.ambient ? 1.0 : 0.0);
+    gl.uniform1f(uniforms.uYaw, params.yawDeg * Math.PI / 180);
+    gl.uniform1f(uniforms.uPitch, params.pitchDeg * Math.PI / 180);
+    gl.uniform1f(uniforms.uZoom, params.zoom);
+
+    var basePt = Math.max(1.8, Math.min(4.8, (canvas.width / (C.PARTICLE_QUALITY_TIERS[activeTier].cols || 480)) * 1.15));
+    gl.uniform1f(uniforms.uPointSize, basePt);
+
+    gl.drawArrays(gl.POINTS, 0, pointCount);
+    gl.bindVertexArray(null);
+    renderedFrames++;
+  }
+
+  function renderAtTime(tSec, slideIndex, audioLevels, beatPulse, opts) {
+    var o = opts || {};
+    if (canvasDetached()) return { rendered: false, reason: 'detached' };
+    if (!gl && !initWebGL()) return { rendered: false, reason: 'no-webgl2' };
+    if (contextLost) return { rendered: false, reason: 'context-lost' };
+
+    if (typeof o.width === 'number' && typeof o.height === 'number' && o.width >= 320 && o.height >= 240) {
+      var rw = Math.floor(o.width / 2) * 2;
+      var rh = Math.floor(o.height / 2) * 2;
+      if (canvas.width !== rw || canvas.height !== rh) {
+        canvas.width = rw;
+        canvas.height = rh;
+      }
+      gl.viewport(0, 0, canvas.width, canvas.height);
+    } else {
+      resizeCanvas();
+    }
+
+    if (typeof slideIndex === 'number' && slideIndex >= 0 && typeof goTo === 'function' && typeof cur !== 'undefined' && cur !== slideIndex) {
+      goTo(slideIndex, 'render');
+      loadCurrentSlideIntoGpu(false);
+    } else if (!hasSlideB) {
+      loadCurrentSlideIntoGpu(false);
+    }
+
+    var al = audioLevels || {};
+    var orb = o.orbit ? C.clampParticleOrbit(o.orbit) : orbit;
+    drawParticlePass({
+      tSec: Number(tSec) || 0,
+      bass: Math.max(0, Math.min(1, Number(al.bass) || 0)),
+      mid: Math.max(0, Math.min(1, Number(al.mid) || 0)),
+      treble: Math.max(0, Math.min(1, Number(al.treble) || 0)),
+      beatPulse: Math.max(0, Math.min(1, Number(beatPulse != null ? beatPulse : al.beatPulse) || 0)),
+      ambient: al.ambient != null ? !!al.ambient : (al.bass == null && al.mid == null && al.treble == null),
+      morphMix: typeof o.morphMix === 'number' ? o.morphMix : 1,
+      morphScatter: typeof o.morphScatter === 'number' ? o.morphScatter : 0,
+      yawDeg: orb.yawDeg,
+      pitchDeg: orb.pitchDeg,
+      zoom: orb.zoom
+    });
+
+    return {
+      rendered: true,
+      width: canvas.width,
+      height: canvas.height,
+      tSec: Number(tSec) || 0,
+      slideIndex: typeof slideIndex === 'number' ? slideIndex : (typeof cur !== 'undefined' ? cur : 0),
+      depthSource: currentDepthSource
+    };
+  }
+
+  // Offline MP4 render + Cast pipeline
+  var activeRenderSessionId = null;
+  var renderCancelRequested = false;
+
+  function setRenderProgressUi(active, label) {
+    if (renderProgEl) renderProgEl.classList.toggle('on', !!active);
+    if (renderLabelEl && label) renderLabelEl.textContent = label;
+    if (btnRenderMp4) btnRenderMp4.disabled = !!active;
+  }
+
+  function invokeTauri(cmd, args) {
+    var inv = (window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke)
+      || (window.__TAURI_INTERNALS__ && window.__TAURI_INTERNALS__.invoke);
+    if (typeof inv !== 'function') return Promise.reject(new Error('Offline MP4 encoding requires the SlideX desktop app (bundled ffmpeg).'));
+    return inv(cmd, args || {});
+  }
+
+  function cancelMp4Render() {
+    renderCancelRequested = true;
+    var sid = activeRenderSessionId;
+    activeRenderSessionId = null;
+    setRenderProgressUi(false, 'Cancelled');
+    if (sid) {
+      invokeTauri('particle_render_cancel', { sessionId: sid }).catch(function () {});
+    }
+  }
+
+  async function renderMp4(opts) {
+    var o = opts || {};
+    if (activeRenderSessionId) throw new Error('A 3D Particle MP4 render is already running.');
+    var slideCount = (typeof items !== 'undefined' && Array.isArray(items) && items.length) ? items.length : 1;
+    var plan = C.computeParticleRenderPlan({
+      preset: o.preset || '720p30',
+      width: o.width,
+      height: o.height,
+      fps: o.fps,
+      slideCount: o.slideCount || slideCount,
+      slideDurationMs: o.slideDurationMs || 4000,
+      transitionMs: o.transitionMs != null ? o.transitionMs : 600,
+      maxDurationSec: o.maxDurationSec || 120
+    });
+
+    var outputPath = o.outputPath || '';
+    if (!outputPath && !o.castAfter) {
+      var dlg = window.__TAURI__ && window.__TAURI__.dialog;
+      if (dlg && typeof dlg.save === 'function') {
+        var stamp = typeof sspExportStamp === 'function' ? sspExportStamp() : String(Date.now());
+        outputPath = await dlg.save({
+          title: 'Save 3D Particles MP4',
+          defaultPath: 'SlideX-3D-Particles-' + stamp + '.mp4',
+          filters: [{ name: 'MP4 Video', extensions: ['mp4'] }]
+        });
+        if (!outputPath) return null;
+      }
+    }
+    if (!outputPath) {
+      outputPath = 'SlideX-3D-Particles-Cast-' + Date.now() + '.mp4';
+    }
+
+    var musicSt = getMusicState();
+    var audioPath = (o.includeAudio !== false && musicSt && musicSt.trackPath) ? musicSt.trackPath : null;
+
+    renderCancelRequested = false;
+    setRenderProgressUi(true, 'Starting…');
+    var wasRaf = !!rafId;
+    if (rafId) { cancelAnimationFrame(rafId); rafId = null; }
+    var prevW = canvas.width, prevH = canvas.height;
+
+    try {
+      var sid = await invokeTauri('particle_render_start', {
+        width: plan.width,
+        height: plan.height,
+        fps: plan.fps,
+        audioPath: audioPath,
+        outputPath: outputPath
+      });
+      activeRenderSessionId = sid;
+
+      for (var f = 0; f < plan.totalFrames; f++) {
+        if (renderCancelRequested) {
+          await invokeTauri('particle_render_cancel', { sessionId: sid }).catch(function () {});
+          throw new Error('Render cancelled.');
+        }
+        var st = C.frameToTimelineState(f, plan);
+        var feats = C.sampleAudioFeatures({
+          track: musicSt.energyTrack,
+          grid: musicSt.grid,
+          now: st.tSec,
+          offsetMs: musicSt.syncOffsetMs,
+          playing: !!(musicSt.energyTrack || musicSt.grid)
+        });
+        renderAtTime(st.tSec, st.slideIndex, feats, feats.beatPulse, {
+          width: plan.width,
+          height: plan.height,
+          morphMix: st.morphMix,
+          morphScatter: st.morphScatter
+        });
+        var dataUrl = canvas.toDataURL('image/png');
+        await invokeTauri('particle_render_frame', {
+          sessionId: sid,
+          frameIndex: f,
+          pngBase64: dataUrl
+        });
+        if (f % 5 === 0 || f === plan.totalFrames - 1) {
+          var pct = Math.round(((f + 1) / plan.totalFrames) * 90);
+          setRenderProgressUi(true, 'Frames ' + pct + '%');
+        }
+      }
+
+      setRenderProgressUi(true, 'Encoding MP4…');
+      var res = await invokeTauri('particle_render_finish', { sessionId: sid });
+      activeRenderSessionId = null;
+      setRenderProgressUi(false, 'Done');
+      notify('3D Particles MP4 saved (' + res.frames + ' frames).');
+      if (o.castAfter && typeof window.sspCastLoadRenderedMp4 === 'function') {
+        await window.sspCastLoadRenderedMp4(res.output_path);
+      }
+      return res;
+    } catch (err) {
+      if (activeRenderSessionId) {
+        await invokeTauri('particle_render_cancel', { sessionId: activeRenderSessionId }).catch(function () {});
+        activeRenderSessionId = null;
+      }
+      setRenderProgressUi(false, '');
+      throw err;
+    } finally {
+      if (prevW > 0 && prevH > 0) {
+        canvas.width = prevW;
+        canvas.height = prevH;
+        if (gl) gl.viewport(0, 0, canvas.width, canvas.height);
+      }
+      if (wasRaf && enabled && !document.hidden && !rafId) {
+        lastFrameMs = 0;
+        rafId = requestAnimationFrame(renderFrame);
+      }
+    }
   }
 
   function renderFrame(nowMs) {
@@ -9939,54 +10387,23 @@ try { initPlaylistWindowSync(); } catch (e) { console.warn('playlist window sync
       : { raw: 1, mix: 1, scatter: 0 };
     if (morphActive && morph.raw >= 1) morphActive = false;
 
-    gl.clearColor(0.02, 0.024, 0.04, 1.0);
-    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-
-    gl.useProgram(program);
-    gl.bindVertexArray(vao);
-
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, texColorA);
-    gl.uniform1i(uniforms.uColorA, 0);
-
-    gl.activeTexture(gl.TEXTURE1);
-    gl.bindTexture(gl.TEXTURE_2D, texDepthA);
-    gl.uniform1i(uniforms.uDepthA, 1);
-
-    gl.activeTexture(gl.TEXTURE2);
-    gl.bindTexture(gl.TEXTURE_2D, texColorB);
-    gl.uniform1i(uniforms.uColorB, 2);
-
-    gl.activeTexture(gl.TEXTURE3);
-    gl.bindTexture(gl.TEXTURE_2D, texDepthB);
-    gl.uniform1i(uniforms.uDepthB, 3);
-
-    var viewAspect = canvas.width / Math.max(1, canvas.height);
-    gl.uniform1f(uniforms.uAspectA, aspectA);
-    gl.uniform1f(uniforms.uAspectB, aspectB);
-    gl.uniform1f(uniforms.uViewAspect, viewAspect);
-    gl.uniform1f(uniforms.uMorphMix, morph.mix);
-    gl.uniform1f(uniforms.uMorphScatter, morph.scatter);
-    gl.uniform1f(uniforms.uTime, nowMs * 0.001);
-    gl.uniform1f(uniforms.uBass, feats.bass);
-    gl.uniform1f(uniforms.uMid, feats.mid);
-    gl.uniform1f(uniforms.uTreble, feats.treble);
-    gl.uniform1f(uniforms.uBeatPulse, feats.beatPulse);
-    gl.uniform1f(uniforms.uAmbient, feats.ambient ? 1.0 : 0.0);
-    gl.uniform1f(uniforms.uYaw, orbit.yawDeg * Math.PI / 180);
-    gl.uniform1f(uniforms.uPitch, orbit.pitchDeg * Math.PI / 180);
-    gl.uniform1f(uniforms.uZoom, orbit.zoom);
-
-    var basePt = Math.max(1.8, Math.min(4.8, (canvas.width / (C.PARTICLE_QUALITY_TIERS[activeTier].cols || 480)) * 1.15));
-    gl.uniform1f(uniforms.uPointSize, basePt);
-
-    gl.drawArrays(gl.POINTS, 0, pointCount);
-    gl.bindVertexArray(null);
-    renderedFrames++;
+    drawParticlePass({
+      tSec: nowMs * 0.001,
+      bass: feats.bass,
+      mid: feats.mid,
+      treble: feats.treble,
+      beatPulse: feats.beatPulse,
+      ambient: feats.ambient,
+      morphMix: morph.mix,
+      morphScatter: morph.scatter,
+      yawDeg: orbit.yawDeg,
+      pitchDeg: orbit.pitchDeg,
+      zoom: orbit.zoom
+    });
 
     if (debugOn && dbgEl) {
       dbgEl.textContent =
-        '3D Particles (PR A)\n' +
+        '3D Particles (PR B)\n' +
         'FPS: ' + guard.fps.toFixed(1) + ' (' + guard.medianMs.toFixed(1) + ' ms)\n' +
         'Tier: ' + activeTier + (fpsGuard.getState().auto ? ' [Auto]' : ' [Manual]') + ' · ' + pointCount + ' pts\n' +
         'Depth: ' + currentDepthSource + '\n' +
@@ -10123,26 +10540,46 @@ try { initPlaylistWindowSync(); } catch (e) { console.warn('playlist window sync
   // Capture phase runs before the main bubble keydown listener, so while 3D is ON
   // r/R (orbit reset) and [ / ] (density) are consumed and never also reach Rotate / Sharpness.
   // While 3D is OFF nothing is consumed and those keys keep their normal behaviour.
+  function isShortcutEditorListening() {
+    if (typeof listeningEl !== 'undefined' && listeningEl) return true;
+    if (typeof listeningId !== 'undefined' && listeningId) return true;
+    return !!document.querySelector('.kekey.listening');
+  }
+  function isShortcutEditorOpen() {
+    var ked = document.getElementById('kedbody');
+    if (!ked) return false;
+    var modal = ked.closest ? ked.closest('.modal, #settings, [role="dialog"]') : null;
+    if (modal && modal.classList && modal.classList.contains('open')) return true;
+    return !!(ked.offsetParent !== null);
+  }
   document.addEventListener('keydown', function (e) {
     if (!enabled) return;
     if (canvasDetached()) { setEnabled(false); return; }
     var tag = e.target && e.target.tagName;
-    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (e.target && e.target.isContentEditable)) return;
-    if (e.ctrlKey || e.metaKey || e.altKey) return;
-    var handled = true;
+    var intercept = typeof C.shouldInterceptParticleKey === 'function'
+      ? C.shouldInterceptParticleKey({
+          enabled: enabled,
+          detached: false,
+          targetTag: tag,
+          isContentEditable: !!(e.target && e.target.isContentEditable),
+          ctrlKey: e.ctrlKey,
+          metaKey: e.metaKey,
+          altKey: e.altKey,
+          key: e.key,
+          shortcutEditorListening: isShortcutEditorListening(),
+          shortcutEditorOpen: isShortcutEditorOpen()
+        })
+      : false;
+    if (!intercept) return;
     if (e.key === 'r' || e.key === 'R') {
       resetOrbit();
     } else if (e.key === '[') {
       setQuality(C.stepParticleQuality(activeTier, -1), true);
     } else if (e.key === ']') {
       setQuality(C.stepParticleQuality(activeTier, 1), true);
-    } else {
-      handled = false;
     }
-    if (handled) {
-      e.preventDefault();
-      e.stopImmediatePropagation();
-    }
+    e.preventDefault();
+    e.stopImmediatePropagation();
   }, true);
 
   // Visibility & resize
@@ -10173,6 +10610,14 @@ try { initPlaylistWindowSync(); } catch (e) { console.warn('playlist window sync
   });
   if (btnReset) btnReset.addEventListener('click', function () { resetOrbit(); btnReset.blur(); });
   if (btnDbg) btnDbg.addEventListener('click', function () { debugOn = !debugOn; syncUiButtons(); btnDbg.blur(); });
+  if (selDepthMode) selDepthMode.addEventListener('change', function () { setDepthMode(selDepthMode.value); selDepthMode.blur(); });
+  if (btnRenderMp4) btnRenderMp4.addEventListener('click', function () {
+    btnRenderMp4.blur();
+    renderMp4({ preset: '720p30' }).catch(function (err) {
+      notify((err && err.message) ? err.message : String(err));
+    });
+  });
+  if (btnRenderCancel) btnRenderCancel.addEventListener('click', function () { cancelMp4Render(); btnRenderCancel.blur(); });
 
   // Hook called from goTo()
   window.sspParticlesHook = function (eventName) {
@@ -10187,9 +10632,18 @@ try { initPlaylistWindowSync(); } catch (e) { console.warn('playlist window sync
     isEnabled: function () { return enabled; },
     setEnabled: setEnabled,
     setQuality: setQuality,
+    setDepthMode: setDepthMode,
+    getDepthMode: function () { return depthMode; },
     resetOrbit: resetOrbit,
     setDebug: function (on) { debugOn = !!on; syncUiButtons(); },
-    setTestAudioOverride: function (obj) { testAudioOverride = obj || null; },
+    setTestAudioOverride: function (obj) {
+      if (!qaModeActive()) return false;
+      testAudioOverride = obj || null;
+      return true;
+    },
+    renderAtTime: renderAtTime,
+    renderMp4: renderMp4,
+    cancelMp4Render: cancelMp4Render,
     resetForNewFiles: function () {
       setEnabled(false);
       resetOrbit();
@@ -10209,6 +10663,8 @@ try { initPlaylistWindowSync(); } catch (e) { console.warn('playlist window sync
         pointCount: pointCount,
         renderedFrames: renderedFrames,
         depthSource: currentDepthSource,
+        depthMode: depthMode,
+        aiUnavailableReason: aiUnavailableReason,
         fallbackDom: currentSlideFallbackDom,
         contextLost: contextLost,
         orbit: Object.assign({}, orbit)
