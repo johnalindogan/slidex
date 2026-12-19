@@ -20,3 +20,4 @@ android/app/src/main/assets/fonts/
 *.iml
 vendor/depth/
 ui/vendor/
+vendor/depth-bundle.js
