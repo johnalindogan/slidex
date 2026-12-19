@@ -1492,6 +1492,9 @@ body.ssp-playlist-window #bmusic,body.ssp-playlist-window #musicTab{display:none
 <button id="showctrl">Show Controls</button>
 
 <script src="slidex-core.js"></script>
+<!-- PR B.1: build-generated flag for the optional offline AI depth bundle (scripts/sync-ui.mjs).
+     Avoids a 404 request for vendor/depth/ort.wasm.min.js when the bundle is not installed. -->
+<script src="vendor/depth-bundle.js"></script>
 <script>
 const g = id => document.getElementById(id);
 const dz = g('dz'), fi = g('fi'), viewer = g('viewer'), stage = g('stage'), app = g('app');
@@ -9835,9 +9838,20 @@ try { initPlaylistWindowSync(); } catch (e) { console.warn('playlist window sync
       : (window.__SLIDEX_QA__ === true);
   }
 
+  // PR B.1: sync-ui writes vendor/depth-bundle.js with window.__SLIDEX_DEPTH_BUNDLE__ = true|false.
+  // When the flag is false (bundle not installed) or missing, skip AI quietly: no <script>
+  // injection, so no console 404. Only a page that never ran sync-ui (flag undefined) probes.
+  function depthBundleFlag() {
+    return (typeof window !== 'undefined') ? window.__SLIDEX_DEPTH_BUNDLE__ : undefined;
+  }
+
   function loadLocalOrtScript() {
     if (window.ort && window.ort.InferenceSession) return Promise.resolve(window.ort);
     if (aiOrtReadyPromise) return aiOrtReadyPromise;
+    if (depthBundleFlag() !== true) {
+      aiUnavailableReason = 'Offline AI depth bundle is not installed';
+      return Promise.reject(new Error(aiUnavailableReason));
+    }
     aiOrtReadyPromise = new Promise(function (resolve, reject) {
       var s = document.createElement('script');
       s.src = DEPTH_ASSET_BASE + 'ort.wasm.min.js';
@@ -10223,6 +10237,21 @@ try { initPlaylistWindowSync(); } catch (e) { console.warn('playlist window sync
     return inv(cmd, args || {});
   }
 
+  // PR B.1: best-effort cancel of an in-flight render when the page unloads/reloads,
+  // so the Rust session slot and temp dir are released right away (TTL reaps the rest).
+  function cancelRenderOnPageUnload() {
+    var sid = activeRenderSessionId;
+    if (!sid) return false;
+    renderCancelRequested = true;
+    activeRenderSessionId = null;
+    try {
+      invokeTauri('particle_render_cancel', { sessionId: sid }).catch(function () {});
+    } catch (_) {}
+    return true;
+  }
+  window.addEventListener('beforeunload', cancelRenderOnPageUnload);
+  window.addEventListener('pagehide', cancelRenderOnPageUnload);
+
   function cancelMp4Render() {
     renderCancelRequested = true;
     var sid = activeRenderSessionId;
@@ -10262,6 +10291,7 @@ try { initPlaylistWindowSync(); } catch (e) { console.warn('playlist window sync
       }
     }
     if (!outputPath) {
+      // Relative name: the desktop app resolves it into %TEMP%/slidex-particle-cast/.
       outputPath = 'SlideX-3D-Particles-Cast-' + Date.now() + '.mp4';
     }
 
@@ -10318,6 +10348,8 @@ try { initPlaylistWindowSync(); } catch (e) { console.warn('playlist window sync
       setRenderProgressUi(true, 'Encoding MP4…');
       var res = await invokeTauri('particle_render_finish', { sessionId: sid });
       activeRenderSessionId = null;
+      // PR B.1: finish returns the resolved absolute output path (output_path).
+      if (res && !res.output_path && res.outputPath) res.output_path = res.outputPath;
       setRenderProgressUi(false, 'Done');
       notify('3D Particles MP4 saved (' + res.frames + ' frames).');
       if (o.castAfter && typeof window.sspCastLoadRenderedMp4 === 'function') {
@@ -10643,6 +10675,7 @@ try { initPlaylistWindowSync(); } catch (e) { console.warn('playlist window sync
     },
     renderAtTime: renderAtTime,
     renderMp4: renderMp4,
+    cancelRenderOnPageUnload: cancelRenderOnPageUnload,
     cancelMp4Render: cancelMp4Render,
     resetForNewFiles: function () {
       setEnabled(false);
@@ -10657,6 +10690,8 @@ try { initPlaylistWindowSync(); } catch (e) { console.warn('playlist window sync
     },
     getState: function () {
       return {
+        activeRenderSessionId: activeRenderSessionId,
+        depthBundleFlag: depthBundleFlag(),
         enabled: enabled,
         tier: activeTier,
         auto: fpsGuard.getState().auto,

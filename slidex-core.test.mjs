@@ -7051,3 +7051,43 @@ test('particles PR B: SlideShowPro.html & Tauri permissions wiring checks', () =
     assert.ok(caps.includes('"' + perm + '"'), 'default.json has ' + perm);
   }
 });
+
+// ---- Phase 2 PR B.1: pre-release polish wiring ----
+test('particles PR B.1: page unload cancels an active particle render session (beforeunload/pagehide)', () => {
+  const html = fs.readFileSync(new URL('./SlideShowPro.html', import.meta.url), 'utf8');
+  const m = html.match(/function cancelRenderOnPageUnload\(\) \{[\s\S]*?\n  \}/);
+  assert.ok(m, 'cancelRenderOnPageUnload defined');
+  assert.ok(m[0].includes("invokeTauri('particle_render_cancel', { sessionId: sid })"));
+  assert.ok(m[0].includes('if (!sid) return false;'), 'no-op when no render is active');
+  assert.ok(html.includes("window.addEventListener('beforeunload', cancelRenderOnPageUnload);"));
+  assert.ok(html.includes("window.addEventListener('pagehide', cancelRenderOnPageUnload);"));
+  assert.ok(html.includes('cancelRenderOnPageUnload: cancelRenderOnPageUnload'));
+});
+
+test('particles PR B.1: Cast render uses a relative name that Rust resolves into the app temp cast dir', () => {
+  const html = fs.readFileSync(new URL('./SlideShowPro.html', import.meta.url), 'utf8');
+  assert.ok(html.includes("outputPath = 'SlideX-3D-Particles-Cast-' + Date.now() + '.mp4';"));
+  assert.ok(html.includes('if (res && !res.output_path && res.outputPath) res.output_path = res.outputPath;'));
+  assert.ok(html.includes('window.sspCastLoadRenderedMp4(res.output_path)'));
+  const rs = fs.readFileSync(new URL('./src-tauri/src/particle_render.rs', import.meta.url), 'utf8');
+  assert.ok(rs.includes('pub const CAST_DIR_NAME: &str = "slidex-particle-cast";'));
+  assert.ok(rs.includes('std::env::temp_dir().join(CAST_DIR_NAME)'));
+  assert.ok(rs.includes('let out = resolve_output_path(&output_path)?.path;'));
+  assert.ok(rs.includes('Self::reap_stale_locked(&mut guard, DEFAULT_STALE_SESSION_TTL);'));
+  assert.ok(!rs.includes('fs::create_dir_all(parent)'), 'no arbitrary parent dir creation');
+});
+
+test('particles PR B.1: missing offline depth bundle falls back quietly (no ort script injection)', () => {
+  const html = fs.readFileSync(new URL('./SlideShowPro.html', import.meta.url), 'utf8');
+  assert.ok(html.includes('<script src="vendor/depth-bundle.js"></script>'));
+  const loader = html.match(/function loadLocalOrtScript\(\) \{[\s\S]*?\n  \}/);
+  assert.ok(loader, 'loadLocalOrtScript defined');
+  const guardIdx = loader[0].indexOf('if (depthBundleFlag() !== true)');
+  const injectIdx = loader[0].indexOf("document.createElement('script')");
+  assert.ok(guardIdx > 0 && injectIdx > guardIdx, 'bundle flag is checked before injecting ort script');
+  const sync = fs.readFileSync(new URL('./scripts/sync-ui.mjs', import.meta.url), 'utf8');
+  assert.ok(sync.includes('window.__SLIDEX_DEPTH_BUNDLE__ = ${depthBundlePresent'));
+  assert.ok(sync.includes("writeFileSync(join(destDir, 'vendor', 'depth-bundle.js'), depthFlagJs);"));
+  const ignore = fs.readFileSync(new URL('./.gitignore', import.meta.url), 'utf8');
+  assert.ok(ignore.includes('vendor/depth-bundle.js'));
+});
