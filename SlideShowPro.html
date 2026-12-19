@@ -4815,7 +4815,9 @@ g('bru').onclick = function() {
   if (thumbIO) { thumbIO.disconnect(); thumbIO = null; }
   clearPlaylistUndo();
   items = []; sls = []; slByIdx = Object.create(null); stripMounted.clear(); plMounted.clear(); plRows = []; plTotalH = 0; selectedItems.clear(); lastClickedMI = -1;
-  [...stage.children].forEach(c => { if (c.id !== 'fnov' && c.id !== 'watchbadge' && c.id !== 'maxcomp' && c.id !== 'maxcomp2') c.remove(); });
+  if (window.sspParticles && typeof window.sspParticles.resetForNewFiles === 'function') { try { window.sspParticles.resetForNewFiles(); } catch (_) {} }
+  if (typeof window.sspMusicClearEnergyTracks === 'function') { try { window.sspMusicClearEnergyTracks(); } catch (_) {} }
+  [...stage.children].forEach(c => { if (c.id !== 'fnov' && c.id !== 'watchbadge' && c.id !== 'maxcomp' && c.id !== 'maxcomp2' && c.id !== 'particleCanvas' && c.id !== 'particleHud' && c.id !== 'particleDebug') c.remove(); });
   g('tstrip').innerHTML = '';
   g('pllist').innerHTML = '';
   stage.classList.remove('hmax','vmax','hmax3','vmax3');
@@ -5223,7 +5225,7 @@ function shufflePlaylist() {
 }
 
 /* ── Slide DOM (virtualized: stage mounts current ±1 only) ── */
-const STAGE_KEEP_IDS = new Set(['fnov', 'watchbadge', 'maxcomp', 'maxcomp2', 'cropbar', 'cropbox', 'cropnotice']);
+const STAGE_KEEP_IDS = new Set(['fnov', 'watchbadge', 'maxcomp', 'maxcomp2', 'cropbar', 'cropbox', 'cropnotice', 'particleCanvas', 'particleHud', 'particleDebug']);
 const THUMB_PLACEHOLDER = 'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="64" height="40"><rect width="64" height="40" fill="%23222222"/></svg>';
 const TRANS_MS = { fade: 500, slide: 600, zoom: 600, none: 0 };
 
@@ -9160,7 +9162,7 @@ try { initPlaylistWindowSync(); } catch (e) { console.warn('playlist window sync
           for (var c = 0; c < ab.numberOfChannels; c++) chans.push(ab.getChannelData(c));
           var mono = C.mixToMono(chans);
           if (typeof C.extractAudioBands === 'function') {
-            energyTracks[path] = C.extractAudioBands(mono, ab.sampleRate);
+            rememberEnergyTrack(path, C.extractAudioBands(mono, ab.sampleRate));
           }
           var res = C.analyzeBeats(mono, ab.sampleRate);
           writeBeatCache(cacheKey, res);
@@ -9195,6 +9197,20 @@ try { initPlaylistWindowSync(); } catch (e) { console.warn('playlist window sync
   }
   /** slideMs() asks for the slide delay. Beat sync covers this PC only; while casting the TV keeps fixed timing. */
   var energyTracks = Object.create(null);
+  var energyOrder = [];
+  var ENERGY_TRACKS_MAX = 24;
+  function rememberEnergyTrack(p, track) {
+    if (!Object.prototype.hasOwnProperty.call(energyTracks, p)) energyOrder.push(p);
+    energyTracks[p] = track;
+    while (energyOrder.length > ENERGY_TRACKS_MAX) {
+      var old = energyOrder.shift();
+      if (old !== p) delete energyTracks[old];
+    }
+  }
+  window.sspMusicClearEnergyTracks = function () {
+    energyTracks = Object.create(null);
+    energyOrder = [];
+  };
   var energyBusy = Object.create(null);
   function ensureCurrentEnergyTrack() {
     var t = q.tracks[loadedIdx];
@@ -9208,7 +9224,7 @@ try { initPlaylistWindowSync(); } catch (e) { console.warn('playlist window sync
       if (ab.duration > C.BEAT_MAX_SECONDS) return;
       var chans = [];
       for (var c = 0; c < ab.numberOfChannels; c++) chans.push(ab.getChannelData(c));
-      energyTracks[p] = C.extractAudioBands(C.mixToMono(chans), ab.sampleRate);
+      rememberEnergyTrack(p, C.extractAudioBands(C.mixToMono(chans), ab.sampleRate));
     }).catch(function () {
       // Safe fallback: particles stay in ambient/beat-grid mode without touching #musicAudio
     }).finally(function () {
@@ -9885,6 +9901,11 @@ try { initPlaylistWindowSync(); } catch (e) { console.warn('playlist window sync
       rafId = null;
       return;
     }
+    if (canvasDetached()) {
+      rafId = null;
+      setEnabled(false);
+      return;
+    }
     rafId = requestAnimationFrame(renderFrame);
 
     if (currentSlideFallbackDom || !hasSlideB || !gl) return;
@@ -9989,8 +10010,21 @@ try { initPlaylistWindowSync(); } catch (e) { console.warn('playlist window sync
     if (btnAuto) btnAuto.classList.toggle('on', fpsGuard.getState().auto);
   }
 
+  function canvasDetached() {
+    return !canvas || !canvas.isConnected;
+  }
+
   function setEnabled(want) {
     var next = !!want;
+    if (next && canvasDetached()) {
+      // Detached canvas: never start the loop or light the 3D button.
+      enabled = false;
+      if (rafId) { cancelAnimationFrame(rafId); rafId = null; }
+      canvas.classList.remove('on', 'dragging');
+      dragging = false;
+      syncUiButtons();
+      return false;
+    }
     if (next === enabled) return enabled;
     if (next) {
       if (!initWebGL()) {
@@ -10086,25 +10120,38 @@ try { initPlaylistWindowSync(); } catch (e) { console.warn('playlist window sync
   });
 
   // Keyboard shortcuts when particle mode is active (never blocks ArrowLeft/ArrowRight)
+  // Capture phase runs before the main bubble keydown listener, so while 3D is ON
+  // r/R (orbit reset) and [ / ] (density) are consumed and never also reach Rotate / Sharpness.
+  // While 3D is OFF nothing is consumed and those keys keep their normal behaviour.
   document.addEventListener('keydown', function (e) {
     if (!enabled) return;
+    if (canvasDetached()) { setEnabled(false); return; }
     var tag = e.target && e.target.tagName;
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (e.target && e.target.isContentEditable)) return;
     if (e.ctrlKey || e.metaKey || e.altKey) return;
+    var handled = true;
     if (e.key === 'r' || e.key === 'R') {
       resetOrbit();
     } else if (e.key === '[') {
       setQuality(C.stepParticleQuality(activeTier, -1), true);
     } else if (e.key === ']') {
       setQuality(C.stepParticleQuality(activeTier, 1), true);
+    } else {
+      handled = false;
     }
-  });
+    if (handled) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+    }
+  }, true);
 
   // Visibility & resize
   document.addEventListener('visibilitychange', function () {
     if (!enabled) return;
     if (document.hidden) {
       if (rafId) { cancelAnimationFrame(rafId); rafId = null; }
+    } else if (canvasDetached()) {
+      setEnabled(false);
     } else if (!rafId) {
       lastFrameMs = 0;
       rafId = requestAnimationFrame(renderFrame);
@@ -10143,6 +10190,17 @@ try { initPlaylistWindowSync(); } catch (e) { console.warn('playlist window sync
     resetOrbit: resetOrbit,
     setDebug: function (on) { debugOn = !!on; syncUiButtons(); },
     setTestAudioOverride: function (obj) { testAudioOverride = obj || null; },
+    resetForNewFiles: function () {
+      setEnabled(false);
+      resetOrbit();
+      currentSlideKey = null;
+      hasSlideA = false;
+      hasSlideB = false;
+      morphActive = false;
+      currentSlideFallbackDom = false;
+      canvas.classList.remove('on', 'dragging');
+      syncUiButtons();
+    },
     getState: function () {
       return {
         enabled: enabled,

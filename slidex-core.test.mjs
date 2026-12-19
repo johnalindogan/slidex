@@ -6841,3 +6841,45 @@ test('particles: SlideShowPro.html wires mode off by default, avoids live Analys
   assert.match(html, /C\.flatDepthMap/);
   assert.match(html, /window\.sspParticlesHook\('slide'/);
 });
+
+test('particles: stage keep lists keep particleCanvas, particleHud, particleDebug (QA #67 blocker)', () => {
+  const html = fs.readFileSync(new URL('./SlideShowPro.html', import.meta.url), 'utf8');
+  const ids = ['particleCanvas', 'particleHud', 'particleDebug'];
+
+  // STAGE_KEEP_IDS used by clearStageSlides() on every normal open / build()
+  const keepMatch = html.match(/const STAGE_KEEP_IDS = new Set\(\[([^\]]*)\]\);/);
+  assert.ok(keepMatch, 'STAGE_KEEP_IDS present');
+  const keepIds = keepMatch[1].split(',').map(s => s.trim().replace(/^'|'$/g, '')).filter(Boolean);
+  for (const id of ids) assert.ok(keepIds.includes(id), 'STAGE_KEEP_IDS keeps ' + id);
+  for (const id of ['fnov', 'watchbadge', 'maxcomp', 'maxcomp2', 'cropbar', 'cropbox', 'cropnotice']) {
+    assert.ok(keepIds.includes(id), 'STAGE_KEEP_IDS still keeps ' + id);
+  }
+  assert.match(html, /\[\.\.\.stage\.children\]\.forEach\(c => \{ if \(!STAGE_KEEP_IDS\.has\(c\.id\)\) c\.remove\(\); \}\);/);
+
+  // "Load new files" (bru) handler #stage keep list
+  const bruStart = html.indexOf("g('bru').onclick = function()");
+  assert.ok(bruStart > 0, 'bru handler present');
+  const bruBody = html.slice(bruStart, html.indexOf('\n};', bruStart));
+  const bruClear = bruBody.split('\n').find(l => l.includes('[...stage.children]'));
+  assert.ok(bruClear, 'bru clears #stage children');
+  for (const id of ids) assert.ok(bruClear.includes("c.id !== '" + id + "'"), 'bru keep list keeps ' + id);
+  assert.match(bruBody, /resetForNewFiles\(\)/, 'bru turns Particle Mode off');
+
+  // No other #stage child-clearing path strips the particle elements
+  const stageClears = html.split('\n').filter(l => /stage\.children/.test(l) && /\.remove\(\)/.test(l));
+  assert.equal(stageClears.length, 2, 'exactly two #stage child-clearing paths');
+
+  // Particle elements are declared inside #stage
+  const stageOpen = html.indexOf('<div id="stage"');
+  assert.ok(stageOpen > 0);
+  for (const id of ids) assert.ok(html.indexOf('id="' + id + '"') > stageOpen, id + ' declared after #stage opens');
+});
+
+test('particles: 3D-mode keys are consumed in capture phase; detached canvas guard; energyTracks bounded', () => {
+  const html = fs.readFileSync(new URL('./SlideShowPro.html', import.meta.url), 'utf8');
+  assert.match(html, /e\.stopImmediatePropagation\(\);\s*\}\s*\}, true\);/, 'particle keydown uses capture + stopImmediatePropagation');
+  assert.match(html, /function canvasDetached\(\) \{\s*return !canvas \|\| !canvas\.isConnected;/);
+  assert.match(html, /ENERGY_TRACKS_MAX = 24/);
+  assert.doesNotMatch(html, /energyTracks\[(p|path)\] = C\.extractAudioBands/, 'all energy writes go through the bounded helper');
+  assert.match(html, /window\.sspMusicClearEnergyTracks/);
+});
